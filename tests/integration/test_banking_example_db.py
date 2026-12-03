@@ -189,7 +189,9 @@ async def _released(pool, scope: UUID) -> UUID:
         await retention.set_policy(
             pool, caller("admin"), retention_class,
             RetentionPolicySet(scope_id=scope, keep_days=retention.HIGH_RISK_MIN_KEEP_DAYS),
-            high_risk_scopes=orchestration.high_risk_scopes)
+            workflows=retention.WorkflowReaders(
+                high_risk_scopes=orchestration.high_risk_scopes,
+                active_workflow_scopes=orchestration.active_workflow_scopes))
     released = await orchestration.set_workflow_status(
         pool, caller("reviewer"), created.id, WorkflowStatusPut(status="active"),
         limits=LIMITS)

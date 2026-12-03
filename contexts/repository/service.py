@@ -44,7 +44,7 @@ from contexts.repository.schema import (
     ComposedContext,
     ComposeRequest,
 )
-from kernel import scopes
+from kernel import gxp_mode, redaction, scopes
 from kernel.scopes import ReviewMode
 from kernel.access import ResolvedActor, require
 from kernel.errors import ScopeNotFound
@@ -318,6 +318,14 @@ async def patch_block(pool, redis, caller: Caller, block_id: UUID, body: BlockPa
     version in `draft`, and refusing the ride-along would make a claim in a
     direct scope unchangeable once it went live. The ratchet judges the claim
     on activation either way.
+
+    **The reason of a superseding change (CHY-283).** `change_reason` lands in
+    the audit entry `block.superseded`, which is kept for good: it is read
+    with the shipped redaction rules and refused where they find an
+    identifier. In a scope in GxP mode superseding a published block without
+    one is refused — the published version is the record, and Annex 11 §9
+    asks why a record changed. Editing a draft changes no record and takes no
+    reason, in GxP mode or outside it.
     """
     editor = await resolve_actor(pool, caller)
     require(editor, "contributor")
@@ -337,9 +345,15 @@ async def patch_block(pool, redis, caller: Caller, block_id: UUID, body: BlockPa
         ) if v is not None
     }
     supersedes = rules.plan_patch(current["status"]) is PatchPlan.SUPERSEDE
+    if supersedes:
+        redaction.refuse_identifiers_in(body.change_reason)
     ratchet.check_key_known(body.governance_key, await store.known_governance_keys(pool))
 
     async with pool.acquire() as conn, conn.transaction():
+        if supersedes:
+            await gxp_mode.require_reason(conn, current["scope_id"], body.change_reason,
+                                          what="a change to a published block",
+                                          field="change_reason")
         direct = await scopes.review_mode_of(conn, current["scope_id"]) is ReviewMode.DIRECT
         ratchet.check_governance_editable(
             plan_supersedes=supersedes and not direct, requested=governance,
@@ -439,6 +453,8 @@ async def _transition(pool, redis, caller: Caller, block_id: UUID, name: str, *,
                       expected_version: int, reason: str | None,
                       hooks: ActivationHooks) -> Approval:
     move = rules.TRANSITIONS[name]
+    # A rejection's reason goes into the audit entry and stays there (CHY-283).
+    redaction.refuse_identifiers_in(reason)
     performer = await resolve_actor(pool, caller)
     require(performer, rules.LOWEST_ROLE)
 

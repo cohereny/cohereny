@@ -1,0 +1,182 @@
+# Requirements of the gate and the electronic signature (CHY-294).
+#
+# One record per requirement, both languages in the same record. The file name is
+# the prefix of every id here; a number is never reused — a requirement that no
+# longer holds is set to `withdrawn`, because a customer may carry the id in a
+# specification of their own. Read by scripts/requirements.py, which writes
+# REQUIREMENTS.md and REQUIREMENTS.de.md from it and checks it against the tests.
+function:
+  en: Gate and electronic signature
+  de: Gate und elektronische Unterschrift
+requirements:
+  - id: REQ-GATE-001
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: No path from a model call leaves a workflow without a human gate.
+      de: Kein Pfad von einem Modellaufruf verlässt einen Workflow ohne ein Gate mit einem Menschen.
+    regulation: "EU AI Act Art. 14(1), 14(4)(d); EU GMP Annex 22 draft (2025) §1; 21 CFR 11.10(f)"
+    catalog: [EU-176, EU-177, US-022]
+    design: [ADR-004, ADR-028, module contexts/orchestration/graph.py]
+    tickets: [CHY-102]
+
+  - id: REQ-GATE-002
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        Four eyes: two different people decide; whoever edited a draft does not
+        approve it; a technical account never approves.
+      de: >-
+        Vier Augen: zwei verschiedene Personen entscheiden; wer einen Entwurf
+        bearbeitet hat, gibt ihn nicht frei; ein technisches Konto gibt nie frei.
+    regulation: "21 CFR 11.10(g); PIC/S PI 041-1 §9.8 item 1; FDA Data Integrity Q&A (2018) Q5"
+    design: [ADR-045, module contexts/repository/four_eyes.py, module contexts/orchestration/service.py]
+    tickets: [CHY-176, CHY-275]
+
+  - id: REQ-GATE-003
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: Only someone who may see a run decides at its gate; the role alone is not enough.
+      de: Nur wer einen Lauf sehen darf, entscheidet an seinem Gate; die Rolle allein reicht nicht.
+    regulation: "EU GMP Annex 11 (2011) §12.1; PIC/S PI 041-1 §9.5 item 1; 21 CFR 11.10(g)"
+    design: [ADR-047, migration 035, module contexts/orchestration/service.py]
+    tickets: [CHY-92]
+
+  - id: REQ-GATE-004
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        A gate asks for at least what the scope's data class and the workflow's
+        risk class require; left unclassified, both count as the strictest.
+      de: >-
+        Ein Gate verlangt mindestens, was Datenklasse des Bereichs und Risikoklasse
+        des Workflows fordern; ohne Einstufung gilt jeweils das Strengste.
+    regulation: "EU AI Act Art. 14(3); EU GMP Annex 11 (2011) §1"
+    design: [ADR-050, migration 044, module contexts/orchestration/service.py]
+    tickets: [CHY-223]
+
+  - id: REQ-GATE-005
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        Past its time limit a gate ends the run as `expired` or escalates to a
+        further gate — never recorded as a decision; a decision made in the
+        meantime stands.
+      de: >-
+        Nach Ablauf seiner Frist beendet ein Gate den Lauf als `expired` oder
+        eskaliert an ein weiteres Gate — nie als Entscheidung aufgezeichnet; eine
+        zwischenzeitliche Entscheidung bleibt.
+    regulation: "EU AI Act Art. 14(4)(d); 21 CFR 11.10(f); PIC/S PI 041-1 §9.5 item 2"
+    design: [ADR-050, migration 042, module contexts/orchestration/service.py]
+    tickets: [CHY-254]
+
+  - id: REQ-GATE-006
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        In GxP mode every decision at a gate is signed with an authentication at
+        the identity provider made for that decision: the person first asks to
+        sign it, and only a sign-in after that request counts, and only once; an
+        earlier sign-in does not count, not even in the same session. Otherwise
+        the API answers 401 `insufficient_user_authentication` with `max_age=0`
+        and names `prompt=login`.
+      de: >-
+        Im GxP-Modus wird jede Entscheidung am Gate mit einer Anmeldung beim
+        Identity Provider unterschrieben, die für diese Entscheidung erfolgt: Die
+        Person fordert die Unterschrift zuerst an, und nur eine Anmeldung nach
+        dieser Anforderung zählt, und nur einmal; eine frühere Anmeldung zählt
+        nicht, auch nicht in derselben Sitzung. Sonst antwortet die API 401
+        `insufficient_user_authentication` mit `max_age=0` und nennt
+        `prompt=login`.
+    regulation: "21 CFR 11.200(a)(1); EU GMP Annex 11 draft (2025) §13.3; RFC 9470"
+    catalog: [EU-140, US-041, US-042]
+    design: [ADR-050, migration 054, module api/deps.py, module kernel/signatures.py, module contexts/orchestration/service.py]
+    tickets: [CHY-280]
+
+  - id: REQ-GATE-007
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        In GxP mode a decision at a gate is stored as a signature with full name,
+        username, role at the time, the meaning fixed for that gate, and time with
+        zone, and is readable through the API; a gate that fixes no meaning, or a
+        token without the full name, is refused rather than signed with less.
+      de: >-
+        Im GxP-Modus wird eine Entscheidung am Gate als Unterschrift gespeichert —
+        voller Name, Benutzername, Rolle zum Zeitpunkt, die für das Gate festgelegte
+        Bedeutung, Zeit mit Zone — und ist über die API lesbar; ein Gate ohne
+        festgelegte Bedeutung oder ein Token ohne vollen Namen wird abgewiesen,
+        statt mit weniger zu unterschreiben.
+    regulation: "21 CFR 11.50; EU GMP Annex 11 (2011) §14 c; EU GMP Annex 11 draft (2025) §13.6"
+    catalog: [EU-141, EU-142, US-034, US-035]
+    design: [ADR-050, migration 053, module kernel/signatures.py, module contexts/orchestration/service.py]
+    tickets: [CHY-281]
+
+  - id: REQ-GATE-008
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        A signature carries the checksum of the gate's input with placeholders;
+        once that input changes, the signature counts as invalid wherever it is
+        read — report, API and export show it as unsigned. A decision naming
+        another checksum than the gate's is refused, in GxP mode one naming none,
+        and the application cannot rewrite a vote once cast.
+      de: >-
+        Eine Unterschrift trägt die Prüfsumme der Gate-Eingabe mit Platzhaltern;
+        ändert sich diese Eingabe, gilt die Unterschrift überall, wo sie gelesen
+        wird, als ungültig — Bericht, API und Export zeigen sie als nicht
+        unterschrieben. Eine Entscheidung, die eine andere Prüfsumme als die des
+        Gates nennt, wird abgewiesen, im GxP-Modus auch eine, die keine nennt; eine
+        abgegebene Stimme kann die Anwendung nicht umschreiben.
+    regulation: "21 CFR 11.70; EU GMP Annex 11 (2011) §14 b; PIC/S PI 041-1 §9.5 item 4"
+    catalog: [EU-137, US-036]
+    design: [ADR-050, migration 053, module kernel/digest.py, module kernel/signatures.py, module contexts/orchestration/service.py]
+    tickets: [CHY-282]
+
+  - id: REQ-GATE-009
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        A rejection at a gate is recorded as a decision, not as a failure: the run
+        ends as `rejected`, and the gate's execution completes with the decision
+        `rejected` and the reviewer's reason.
+      de: >-
+        Eine Ablehnung am Gate wird als Entscheidung aufgezeichnet, nicht als
+        Fehler: Der Lauf endet als `rejected`, die Ausführung des Gates schließt mit
+        der Entscheidung `rejected` und der Begründung des Prüfers ab.
+    regulation: "EU AI Act Art. 14(4)(d)"
+    design: [ADR-050, module contexts/orchestration/service.py]
+    tickets: [CHY-328]
+
+  - id: REQ-GATE-010
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        A vote names only a review area the gate asks for; at a gate without areas
+        a named area is refused, and nothing is recorded.
+      de: >-
+        Ein Votum nennt nur einen Prüfbereich, den das Gate verlangt; an einem Gate
+        ohne Bereiche wird ein genannter Bereich abgewiesen, und nichts wird
+        aufgezeichnet.
+    regulation: "EU GMP Annex 11 (2011) §6"
+    design: [ADR-032, ADR-050, module contexts/orchestration/service.py]
+    tickets: [CHY-328]

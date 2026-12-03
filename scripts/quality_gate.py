@@ -49,6 +49,7 @@ import subprocess
 import sys
 
 import architecture
+import requirements as requirements_spec
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASELINE = ROOT / "quality-baseline.json"
@@ -351,6 +352,30 @@ def planned_operations() -> int:
     )
 
 
+def requirement_counts() -> dict[str, int]:
+    """Two numbers from requirements/ and the tests (CHY-294).
+
+    `planned_requirements` is a ceiling: a planned requirement is a promise, and
+    M5b would otherwise collect promises instead of tests. It falls when a ticket
+    sets its requirement active, and rises only when the baseline is raised with a
+    reason in the merge request.
+
+    `requirement_markers` is a floor, the only one here apart from coverage: the
+    number of `@pytest.mark.req` sites in tracked tests. A requirement with three
+    tests loses one without P2 noticing (tests/test_requirements.py); this notices.
+    Both come from the same functions the `test` job runs, so the two jobs cannot
+    disagree about what a marker is.
+    """
+    _require_git()
+    source = requirements_spec.load()
+    markers, _ = requirements_spec.scan(
+        requirements_spec.tracked_test_files(requirements_spec.tracked_files()))
+    return {
+        "planned_requirements": sum(1 for r in source.requirements if r.status == "planned"),
+        "requirement_markers": len(markers),
+    }
+
+
 def collect() -> dict:
     m = {
         "_tools": tool_versions(),
@@ -359,6 +384,7 @@ def collect() -> dict:
         **{f"boundary_{k}": v for k, v in boundaries().items()},
         "api_db_calls": api_db_calls(),
         "planned_operations": planned_operations(),
+        **requirement_counts(),
     }
     cov = coverage_percent()
     if cov is not None:
@@ -426,6 +452,23 @@ def untracked_sources() -> list[str]:
     return sorted(line for line in out.splitlines() if line.endswith((".py", ".sql")))
 
 
+#: Metrics that may rise, not fall. Evidence that shrinks is a regression even
+#: when every rule in tests/test_requirements.py still holds (CHY-294).
+FLOORS = (
+    ("requirement_markers", "req-Marker an Tests (Untergrenze)"),
+)
+
+
+def _floors(current: dict, base: dict) -> tuple[list[str], list[str]]:
+    """(worse, better) for the floor metrics — the comparison the other way round."""
+    worse, better = [], []
+    for key, label in FLOORS:
+        if key in current and key in base and current[key] != base[key]:
+            side = worse if current[key] < base[key] else better
+            side.append(f"{label}: {base[key]} → {current[key]}")
+    return worse, better
+
+
 def compare(current: dict, base: dict) -> tuple[list[str], list[str]]:
     worse, better = [], []
 
@@ -455,6 +498,7 @@ def compare(current: dict, base: dict) -> tuple[list[str], list[str]]:
         ("api_db_calls", "Datenbankaufrufe in api/"),
         ("codespell", "codespell"),
         ("planned_operations", "geplante Operationen (501)"),
+        ("planned_requirements", "geplante Anforderungen (requirements/, status planned)"),
     ):
         if key not in current or key not in base:
             continue
@@ -462,6 +506,10 @@ def compare(current: dict, base: dict) -> tuple[list[str], list[str]]:
             worse.append(f"{label}: {base[key]} → {current[key]}")
         elif current[key] < base[key]:
             better.append(f"{label}: {base[key]} → {current[key]}")
+
+    floor_worse, floor_better = _floors(current, base)
+    worse += floor_worse
+    better += floor_better
 
     if "coverage_percent" in current and "coverage_percent" in base:
         # 0.5 points of slack: coverage moves slightly when a line is

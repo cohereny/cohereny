@@ -4,9 +4,9 @@
 
 **SHAPE · ADAPT · LEARN · REPEAT**
 
-> **Version:** 2.75 (basiert auf Whitepaper v4.44)
+> **Version:** 2.77 (basiert auf Whitepaper v4.45)
 > **Autor:** Thomas Roth
-> **Datum:** 2026-11-10
+> **Datum:** 2026-12-03
 > **Status:** Pre-Release (vor 1.0)
 > **Template:** Arc42 v8.2 (arc42.org)
 
@@ -20,6 +20,16 @@
 >
 > **Ziel und Stand:** Cohereny ist ein Pre-Release. Das Dokument beschreibt das Ziel 1.0; was
 > heute fehlt, trägt den Meilenstein, der es bringt (→ M5 … M8, Übersicht im Whitepaper §10).
+
+**Änderungen v2.76 → v2.77 (2026-12-03) — CHY-359, CHY-325: Release 0.3.0:**
+- **§5.6, Zusammenführung:** Ein Lauf, bei dem nicht jeder Pfad an einem `wait_all`-Join ankommt, endet als `failed` und nennt Join und Zweige; die Prüfung eines Workflows warnt vor dieser Form, ohne sie abzuweisen (CHY-325). Bis zum Release unter Embargo und deshalb erst jetzt nachgetragen.
+
+**Änderungen v2.75 → v2.76 (2026-12-02) — CHY-358: die Urlaubsketten A–D auf dev:**
+- **ADR-051 neu:** Hash-Kette über das Audit-Log, Siegel der Läufe, Anker außerhalb der Datenbank (CHY-290); ADR-009 verweist darauf.
+- **ADR-045, ADR-050:** Kästen zu den Maßnahmen des GxP-Modus aus Kette A — Starter und admin, Freigabe einer Fassung, Unterschrift, Bindung an die Prüfsumme, eigene Anmeldung — und aus Kette C: Die Ablehnung schließt das Gate ab.
+- **ADR-046:** dritter Nachtrag zu den Fristen im GxP-Modus und zu den drei Befehlen des Timers (CHY-283, CHY-302, CHY-326).
+- **ADR-024, ADR-026, ADR-028, ADR-048:** berichtigt oder präzisiert nach Funden der Ketten C und D.
+- **§7.3, §8.2:** Verweis auf die Netztabelle der Systembeschreibung; Lesen und Belegen des Audit-Trails.
 
 **Änderungen v2.74 → v2.75 (2026-11-10) — CHY-118: Art. 50(2) KI-VO bewertet:**
 - **§13:** Die Kennzeichnung nach Art. 50(2) liegt im Modell; Cohereny reicht durch, ohne sie zu entfernen, und kennzeichnet nicht selbst — wer ein Modell ohne Wasserzeichen anbindet, trägt die Pflicht (entschieden 10.11.2026, Verhaltenskodex der Kommission vom 10.06.2026). Die Zeile im Risikoregister ist erledigt. Fußnote zum Omnibus: Die Übergangsfrist bis 02.12.2026 gilt nur für Systeme, die vor dem 02.08.2026 in Verkehr waren. Begründung in `compliance/eu-ai-act.md`.
@@ -1180,6 +1190,13 @@ stilles Versanden ist keine Option.
 genommen; ein `join_gateway` mit `join_policy` wartet auf alle Pfade (`wait_all`), auf den ersten
 (`wait_any`) oder verwirft die Nachzügler (`first_wins`). Die Zweige laufen heute nacheinander;
 `execution_mode` wird gespeichert, aber noch nicht ausgewertet (`contexts/orchestration/runner.py`).
+Kommt an einem `wait_all`-Join nicht jeder Pfad an — etwa weil eine Bedingung davor nur einen Zweig
+genommen hat —, endet der Run nicht als `complete`, denn was hinter dem Join steht, auch das Gate,
+liefe nie: Er endet als `failed` und nennt den Join und die Zweige, auf die er wartete (Ursache
+`join_never_ready`). `POST /v1/workflows/{id}/validate` warnt vor dieser Form (`join_may_never_fire`:
+ein `wait_all`-Join hinter einem Zweig, der nicht genommen werden muss), ohne sie abzuweisen; die
+Aktivierung hält die Warnung in ihrem Audit-Eintrag fest. Wo nur ein Zweig ankommen soll, passen
+`wait_any` oder `first_wins` (CHY-325).
 
 ```mermaid
 graph LR
@@ -2430,6 +2447,8 @@ In der Referenzinstallation laufen alle Komponenten als Docker-Container auf dem
 | LiteLLM            | Compute lokal  | HTTP (lokale Laufzeit, z. B. Ollama) | 11434 | intern, LAN      |
 | LiteLLM            | Compute Cloud  | HTTPS                      | 443   | extern; Ollama Cloud nur `public`, Claude vorgesehen |
 
+> Maßgeblich für Kunden ist die Netztabelle in `gxp/system-description.md` §5: jede Verbindung, die das Produkt annimmt oder öffnet, aus dem Code erzeugt und von Tests gehalten (CHY-297). Diese Tabelle zeigt die Referenzinstallation und wird nicht mehr nachgeführt.
+
 ---
 
 ## 8. Querschnittliche Konzepte
@@ -2456,7 +2475,9 @@ Fachdaten — Kontext-Blöcke aller Typen, also auch Routing-Regeln und Kalibrie
 - **Vorgänger-Verlinkung:** `superseded_by_version` zeigt auf die nachfolgende Version
 - **Actor-Entkopplung:** Personenbezug nur über die Actor-ID, nie direkt
 
-Die Trigger schützen gegen Fehler der Anwendung und gegen ihre Datenbankrolle, die keine Tabelle besitzt und keinen Trigger abschalten darf (ADR-009, CHY-85). Gegen die Zugangsdaten der Eigentümerin schützen sie nicht (SECURITY.md).
+Die Trigger schützen gegen Fehler der Anwendung und gegen ihre Datenbankrolle, die keine Tabelle besitzt und keinen Trigger abschalten darf (ADR-009, CHY-85). Gegen die Zugangsdaten der Eigentümerin schützen sie nicht (SECURITY.md); eine Änderung durch sie zeigt seit ADR-051 die Hash-Kette, geprüft gegen einen Kopf außerhalb der Datenbank.
+
+**Lesen und Belegen (CHY-286, CHY-288; auf dev mit !259):** Der Audit-Trail lässt sich nach Objekt, Person, Aktion, Zeitraum und einem Wort in der Begründung durchsuchen und vollständig als CSV oder JSONL exportieren. Die Hürde aus CHY-31 gilt auch für Kombinationen, und jeder Export wird vor der ersten Zeile aufgezeichnet. Der Benutzerbericht (`GET /v1/admin/accounts`, nur `admin`, nie ein technisches Konto) listet jedes Konto mit Rolle, Mitgliedschaften als Zeiträume und deren Änderungen. Wer sich anmelden kann, entscheidet weiter der Identity Provider; der Abgleich ist Sache des Betreibers.
 
 Konsequenz: Fachliche Geschichte ist vollständig rekonstruierbar; der Personenbezug der Handelnden lässt sich durch Actor-Anonymisierung entfernen, ohne die Fachhistorie zu beschädigen (Löschweg nach Art. 17; Payload-Daten → M5, §8.3).
 
@@ -2904,6 +2925,8 @@ Vererbung: Ein Block mit `scope_path = 'org_acme.team_it'` (ltree) ist sichtbar 
 **Status:** Entschieden (2026-06-29)
 
 > **Umsetzungsstand (06.11.2026):** Alle vier Punkte sind umgesetzt: 1 (Migration 001), 3 und 4 (Migration 012), 2 seit CHY-85 (Migrationen 033, 034), anders als im Text benannt — siehe Nachtrag. Punkt 3 mit einer Abweichung: Ab dem INSERT fest sind `block_id`, `version`, `scope_id`, `block_type`, `author_id` und `created_at`; `content`, `metadata`, `tags` und seit Migration 016 die Governance-Spalten erst außerhalb von `draft` — ein Entwurf wird an Ort und Stelle bearbeitet. Die erste Konsequenz gilt gegen die Anwendung und ihre Datenbankrolle, nicht gegen die Eigentümerin der Tabellen: Wer deren Zugangsdaten besitzt, kann einen Trigger abschalten.
+
+> **Ergänzt durch ADR-051 (02.12.2026, CHY-290; auf dev mit !259):** Seit Migration 055 zeigt eine Hash-Kette jede Änderung am Audit-Log, die die Eigentümerin oder ein Superuser vornimmt — gegen einen Kopf, der außerhalb der Datenbank aufbewahrt wird.
 
 **Kontext:** Das Append-Only-Prinzip war bisher nur in der Anwendungsschicht erzwungen. Ein direktes SQL UPDATE auf versionierte Tabellen wäre technisch möglich und würde die Revisionssicherheit zerstören.
 
@@ -3397,6 +3420,8 @@ Beides schließt sich nicht aus: Cohereny nutzt für den Modellzugang selbst ein
 
 > **Teilweise überholt durch ADR-043 (06.10.2026):** Punkt 1 gilt nicht mehr — Testfälle sind Kalibrieranker im Kontext-Repository, Messungen stehen in `benchmark_runs`/`benchmark_measurements`. Der nächtliche Lauf aus Punkt 2 gilt wieder (ADR-044, 03.11.2026), dazu Läufe bei Änderungen und auf Abruf. **Umsetzungsstand (31.10.2026):** Adaption-Discovery, `PromptAdaptation`, die DPO-Pipeline (CHY-70) und `GET /v1/adaptvault/export/dpo` sind nicht gebaut. `TranslationRule`-Einträge, auf die sich der Kontext stützt, gab es nie als Blocktyp.
 
+> **Berichtigt (02.12.2026; Kette D, CHY-300, offene Entscheidung 4, von Thomas am 20.11. abgenommen):** Anpassungen werden nicht „automatisch als PromptAdaptation gespeichert“ (Punkt 2). Ein Vorschlag des Lernkontexts wird ein Blockentwurf und geht durch dieselbe Freigabe wie jeder Block (`contexts/learning`); ein automatisches Überschreiben ist genau das, was die Schleife verhindern soll. Die Zweckbestimmung (`gxp/intended-use.md`) beschreibt es so.
+
 **Kontext:** Die Adaptionsschicht von Cohereny wird aktuell durch manuell gepflegte `TranslationRule`-Einträge im Kontext-Repository betrieben. Das ist für den PoC ausreichend, skaliert aber nicht: Bei wachsender Modell- und Domänenanzahl (jedes neue Modell × jede neue Domäne = eigene Regeln) übersteigt der Pflegeaufwand die verfügbare Zeit. Gleichzeitig entstehen durch den Multi-Modell-Betrieb natürliche ranked pairs (Modell A liefert bessere Outputs als Modell B auf demselben Prompt), die für DPO-Training genutzt werden könnten.
 
 **Entscheidung:** Drei aufeinander aufbauende Mechanismen, die zusammen einen selbstverstärkenden Qualitäts-Loop bilden:
@@ -3483,6 +3508,8 @@ Für ein System, dessen Zweck Governance und Nachweisbarkeit ist, wäre ausgerec
 **Status:** Entschieden (2026-08-11)
 
 > **Umsetzungsstand (09.11.2026):** Gerichteter Graph mit Zyklen, `loop_limit` je Rückkante, Zähler je Kante und Lauf und die Prüfung, dass Sub-Workflow-Aufrufe keinen Zyklus bilden, sind gebaut (Migration 018, Validator in `contexts/orchestration/graph.py`, Runner CHY-127). Abweichend: Eine Rückkante ohne `loop_limit` lehnt die Aktivierung mit 409 ab, nicht mit 422. Der Vermerk ist seit 09.11.2026 gebaut, als `workflow.loop_exhausted` (CHY-150, Nachtrag unten). Nicht gebaut: das Übersteuern der Grenze je Lauf; Workflow-Läufe haben keinen `effective_config`-Schnappschuss.
+
+> **Berichtigt (02.12.2026, CHY-327; auf dev mit !257):** Die Zähler gelten je Kante und Lauf, nicht je Runde einer äußeren Schleife. Die Rundengrenze des Runners ist deshalb aus der Summe der `loop_limit` abgeleitet, nicht aus ihrem Produkt; der Satz in den Konsequenzen („mal Produkt der umschließenden `loop_limit`“) überschätzt sie. Ein Lauf, der die Grenze erreicht, endet `failed` mit dem Grund `did_not_settle`.
 
 **Kontext:** §5.6 Domäne 2 legte den Workflow bis v2.6 als **DAG** fest. Die Prüfung am 11.08. ergab, dass diese Festlegung weder begründet noch umgesetzt war:
 
@@ -3583,6 +3610,8 @@ Keine der Regeln, die den Compliance-Anspruch tragen, ist in XSD ausdrückbar �
 ### ADR-028: Eigener Workflow-Runner statt LangGraph im Kern (neu in v2.7)
 
 **Status:** Entschieden (2026-08-11)
+
+> **Präzisiert (02.12.2026, CHY-326; auf dev mit !257):** „Fortsetzbar nach Neustart“ in Punkt 2 gilt für den Wartezustand am Gate. Ein Knoten, der läuft, lebt im Prozess, der ihn beansprucht hat; stirbt der Prozess, wird der Lauf nicht fortgesetzt, sondern von `cc runs reap` nach `IN_FLIGHT_LIMIT` ohne Lebenszeichen als `failed` beendet.
 
 **Kontext:** Cohereny nutzt LangGraph in den Piloten (Study, Banking). Mit dem Schritt vom fest verdrahteten Piloten zum konfigurierbaren Workflow (§5.6) stellt sich die Frage, ob LangGraph auch die Ausführung der aus der Datenbank gelesenen Definitionen übernimmt.
 
@@ -4672,6 +4701,8 @@ Im August entstand die Idee eines Embedding-basierten Drift-Detektors, der bei j
 
 > **Umsetzungsstand (05.11.2026):** gebaut, auf dev seit 05.11. (MR !184): `contexts/repository/four_eyes.py`, Migration 029, `block.created` und `block.edited` im Audit (CHY-171). Die Gruppe `chy-service-accounts` der Referenzinstallation folgt in ihrer Infrastruktur (INFRA-165).
 
+> **Ergänzt durch CHY-275, CHY-284 und CHY-338 (01.12.2026, Thomas; auf dev mit !256):** Im GxP-Modus gilt die zweite Person auch am Gate, bei Stichproben und bei der Freigabe einer Workflow-Fassung. Am Gate und bei Stichproben entscheidet weder, wer den Lauf gestartet oder den direkten Aufruf gemacht hat — bei einem Unterlauf auch nicht, wer einen Lauf darüber gestartet hat —, noch ein Konto mit der Rolle `admin`; lässt sich der Starter nicht feststellen, wird ebenfalls abgewiesen. Eine Workflow-Fassung aktiviert nicht, wer sie angelegt, kopiert oder ihren Graphen als Entwurf geändert hat, und nicht `admin`; wer geschrieben hat, liest die Regel wie in Punkt 2 aus der Zeile und dem Audit-Log. Außerhalb des GxP-Modus wird die Freigabe angenommen und wie in Punkt 5 gekennzeichnet (`self_approved` im Audit-Eintrag, Warnung im Log, `Cohereny-Notice`). Einen Einzelbetrieb wie in Punkt 4 gibt es im GxP-Modus nicht: Ein GxP-Bereich braucht Personen der Rolle `reviewer` oder `architect`, die keine admins sind. Die Regel ist rein (`contexts/orchestration/decider.py`), der Modus wird beim Entscheiden gelesen.
+
 **Kontext:** Seit CHY-87 und CHY-160 entscheiden Bausteine darüber, wohin Daten gehen. Routing-Regeln wählen das Modell, die Datenklasse des Geltungsbereichs begrenzt, welche Modelle in Frage kommen (ADR-041). Die Freigabe zeichnete Autor und Freigebenden auf, erzwang aber nicht, dass es zwei Personen sind — eine harte Regel hätte die Freigabe im Einzelbetrieb unmöglich gemacht (CHY-43, ADR-042 Punkt 1).
 
 Beim Umsetzen zeigte sich eine größere Lücke: **In direkten Geltungsbereichen brauchte eine Routing-Regel gar keine Freigabe.** Ein Contributor legte sie an, und sie war sofort aktiv (ADR-042 Punkt 2). Stand der Bereich auf `public`, schickte er damit allein Daten in die Cloud.
@@ -4718,7 +4749,7 @@ Jede Freigabe eines Datenfluss-Bausteins trägt im Audit `four_eyes: second_pers
 - (−) Eine beförderte Kopie (`promote`) zählt den Befördernden als Schreiber, nicht die Schreiber der Quelle. Ein Datenfluss-Baustein, der seit dieser Entscheidung im Quellbereich aktiv wurde, hatte dort bereits vier Augen
 - (−) **Der Banking-Pilot wählt Modelle noch an den Routing-Regeln vorbei**, über `workflow_configs` und Overrides je Lauf (CHY-42, CHY-196). Für ihn gilt diese Entscheidung nicht; er wird abgelöst (CHY-172, CHY-179)
 
-**Betrifft:** CHY-163, CHY-171, CHY-43, CHY-170, CHY-223, CHY-179, INFRA-165, ADR-011, ADR-017, ADR-030, ADR-041, ADR-042
+**Betrifft:** CHY-163, CHY-171, CHY-275, CHY-284, CHY-338, CHY-43, CHY-170, CHY-223, CHY-179, INFRA-165, ADR-011, ADR-017, ADR-030, ADR-041, ADR-042
 
 ---
 
@@ -4769,7 +4800,9 @@ Zwei Anforderungen ziehen in verschiedene Richtungen. DSGVO Art. 5(1)(e) verlang
 
 **Zweiter Nachtrag (2026-11-09, CHY-254; ADR-050 Punkt 9):** Geschlossen. Ist die Inhaltsfrist seit Erreichen des Gates abgelaufen, endet der Lauf `expired`, und sein Inhalt geht im selben Schritt — dem Löschen überlassen, bliebe er eine ganze Frist länger, denn es zählt ab `completed_at`. `expired` zählt danach für die Fristen wie jeder beendete Lauf. Angestoßen von `cc oversight expire` aus dem Timer des Betriebs, wie das Löschen (Punkt 5).
 
-**Betrifft:** CHY-17, CHY-19, CHY-63, CHY-85, CHY-174, CHY-179, CHY-231, CHY-242, CHY-254, INFRA-167, ADR-016, ADR-030, ADR-041, ADR-044, ADR-049
+**Dritter Nachtrag (2026-12-02, CHY-283, CHY-302, CHY-326; auf dev mit !257 und !259):** Im GxP-Modus sind Fristen Entscheidungen, die stehen: Kein Workflow wird aktiviert, solange die Inhaltsfrist die mitgelieferte Vorgabe ist; die Spur wird nie kürzer gehalten als der Inhalt; keine Frist wird verkürzt, solange ein Workflow aktiv ist (409). Eine Mindestzahl an Tagen gibt Cohereny nicht vor. Jede Änderung einer Frist braucht dort einen Grund. Zu Punkt 5: Aus demselben Timer laufen jetzt drei Befehle — `cc oversight expire` (Gate), `cc runs reap` (Lauf ohne lebenden Prozess, CHY-326) und `cc retention purge` (Fristen). Danach ist jeder Lauf, der nicht mehr arbeitet, ein beendeter oder ein wartender mit eigener Regel.
+
+**Betrifft:** CHY-17, CHY-19, CHY-63, CHY-85, CHY-283, CHY-302, CHY-326, CHY-174, CHY-179, CHY-231, CHY-242, CHY-254, INFRA-167, ADR-016, ADR-030, ADR-041, ADR-044, ADR-049
 
 ---
 
@@ -4815,6 +4848,8 @@ Zwei Anforderungen ziehen in verschiedene Richtungen. DSGVO Art. 5(1)(e) verlang
 **Status:** Entschieden (2026-11-08, Thomas; CHY-173)
 
 > **Umsetzungsstand (08.11.2026):** auf dev seit 08.11.2026 (!209, Migration 040); test und prod mit dem nächsten Release. Registriert: `banking.ratios@1`, `banking.anomalies@1`.
+
+> **Ergänzt (02.12.2026, CHY-327; auf dev mit !257):** Ein Ergebnis, das nicht endlich ist (`inf`, `nan`), lässt den Schritt scheitern, mit benanntem Grund wie in Punkt 4.
 
 **Kontext:** Der Banking-Ablauf hat Schritte, die kein Modell brauchen und keines haben dürfen: Kennzahlen aus den gelesenen Werten (`calculate_ratios`) und regelbasierte Auffälligkeiten mit Schwellen (der deterministische Teil von `detect_anomalies`). Der Runner kannte dafür keinen Knotentyp. `tool_call` bleibt verweigert, weil es Seiteneffekte hätte (Buch 14.2). Ein Rechenschritt als `llm_call` wäre falsch: Eine Eigenkapitalquote rechnet man, man lässt sie nicht schätzen.
 
@@ -4920,6 +4955,8 @@ Und der Weg hinein muss zu den Platzhaltern passen: Ein Lauf wird mit Platzhalte
 > **Umsetzungsstand (09.11.2026):** gebaut, auf dev in vier MRs — !214 Zeitablauf und Eskalationskante (Migration 042), !216 Bereiche (043), !217 Mindeststufe (044), !218 `sample` (045); test und prod mit dem nächsten Release. Wirksam wird der Zeitablauf erst mit dem Timer des Betriebs (INFRA-167); `cc` lief bis CHY-257 in keinem Container.
 
 > **Ergänzt durch CHY-199 (10.11.2026, Thomas):** `/v1/complete` hat kein Gate. Für einen direkten Aufruf gilt deshalb dieselbe Mindeststufe wie für ein Gate, und nur `sample` lässt ihn zu. Die Risikoklasse direkter Aufrufe legt ein Bereich fest (`PUT /v1/scopes/{id}/direct-call-risk-class`, ab `architect`, mit Audit; Migration 047, nur anfügbar). Entlang der Kette gilt die strengste, ohne Einstufung `high`. Direkte Aufrufe antworten damit nur bei Datenklasse `public` oder `internal` und Einstufung `minimal`; sonst antwortet `/v1/complete` mit 409 und dem Grund, vor dem Routing und vor jedem Modell. Verworfen: nur die Datenklasse (ließe Hochrisiko-Zwecke in Bereichen mit öffentlichen Daten zu, ohne dass es jemand entschieden hat) und „immer gesperrt“ (nähme der serve-Oberfläche ihren Hauptbaustein).
+
+> **Ergänzt durch CHY-281, CHY-282, CHY-280 und CHY-328 (auf dev mit !256 und !257, 01.12.2026):** Jede Stimme trägt die SHA-256 der Gate-Eingabe, wie der Lauf sie mit Platzhaltern gespeichert hat. Eine Entscheidung über eine andere Eingabe wird abgewiesen (409), und eine Unterschrift, deren Eingabe sich danach geändert hat, liest sich als nicht unterschrieben (Migration 053, `kernel/signatures.py`). Im GxP-Modus ist die Entscheidung eine elektronische Unterschrift: Die Stimme hält vollen Namen, Benutzernamen und Rolle zum Zeitpunkt und die Bedeutung, die das Gate festlegt (`signature_meaning`); der Audit-Eintrag hält Bedeutung und Prüfsumme, nie den Namen. Jede Unterschrift braucht eine eigene Anmeldung: zuerst eine Unterschriftsanforderung für genau diese Entscheidung (`POST …/signing-requests`, Zeit von der Uhr der Datenbank, fünf Minuten gültig), dann eine Anmeldung beim Identity Provider mit `prompt=login`. Es zählt nur eine Anmeldung, deren `auth_time` nicht vor der Anforderung liegt, und jede nur einmal; sonst 401 nach RFC 9470 (Migration 054). Verworfen wurde ein Frischefenster („`auth_time` höchstens N Sekunden alt“): Es ließe die Anmeldung der Sitzung zählen, die vor der Absicht zu unterschreiben lag. Wie stark die Anmeldung ist (`amr`, `acr`), prüft Cohereny nicht; das richtet der Betreiber am Identity Provider ein. Eine Ablehnung schließt die Gate-Ausführung als Entscheidung ab (`complete` mit `{"decision": "rejected"}`), nicht als `failed` (CHY-328). Seit Kette B verlangt der GxP-Modus an derselben Stelle einen Grund (CHY-283, auf dev mit !259).
 
 **Kontext:** ADR-004 macht das Gate zum Kern, der sich nicht abschalten lässt: Kein Workflow wird ohne
 `human_review` aktiviert, keine Ausgabe eines `llm_call` erreicht das Ende ohne eines. Wie streng das Gate
@@ -5091,7 +5128,61 @@ Danach CHY-178 (Banking-Ablauf) mit `risk_class = high`, Gates mit den Bereichen
 Eskalation an eine höhere Kompetenzstufe.
 
 **Betrifft:** CHY-223, CHY-180, CHY-254, CHY-176, CHY-178, CHY-199, CHY-200, CHY-92, CHY-234, CHY-17,
-CHY-256, CHY-257, INFRA-167, ADR-004, ADR-040, ADR-041, ADR-044, ADR-046, ADR-047, ADR-049
+CHY-256, CHY-257, CHY-280, CHY-281, CHY-282, CHY-283, CHY-328, INFRA-167, ADR-004, ADR-040, ADR-041, ADR-044, ADR-046, ADR-047, ADR-049
+
+---
+
+### ADR-051: Hash-Kette über das Audit-Log, Siegel der Läufe, Anker außerhalb der Datenbank (neu in v2.76)
+
+**Status:** Entschieden (10./11.11.2026, E2) · **Ergänzt:** ADR-009
+
+> **Umsetzungsstand (02.12.2026):** gebaut mit CHY-290 (Migration 055), auf dev seit 02.12.2026 (!259). Erster Lauf von `cc verify` gegen den Bestand von dev am selben Tag: 2775 Glieder für 2775 Einträge, keine Befunde.
+
+**Kontext:** Das Audit-Log ist seit Migration 011 nur anhängbar, seit CHY-85 (033) hat die Anwendung kein Recht, das zu
+ändern. Die Migrationsrolle (Eigentümerin) und der Superuser können einen Trigger abschalten, einen Eintrag ändern und
+den Trigger wieder einschalten, ohne dass etwas davon zeugt. GxP verlangt, dass veränderte Aufzeichnungen erkannt werden
+(21 CFR 11.10(a), US-003; EU-097) und der Kunde die Prüfung selbst ausführen kann.
+
+**Entscheidung:**
+
+1. **Ein Glied je Eintrag** (10.11.2026), keine Prüfpunkte in Abständen. Tabelle `audit_chain(seq, form, entry_id,
+   prev_hash, hash)`, `hash = SHA-256(Form, prev_hash, seq, alle Spalten des Eintrags)`. Felder mit Längenpräfix, das
+   Payload als jsonb-Text der Datenbank, die Zeit in UTC mit Mikrosekunden.
+2. **In der Datenbank, beim Commit.** Ein Constraint-Trigger `DEFERRABLE INITIALLY DEFERRED` hängt die Glieder an,
+   wenn die Transaktion committet, unter einer Sperre auf `audit_chain` (EXCLUSIVE), die bis zum Ende des Commits hält.
+   So entsteht die Commit-Reihenfolge ohne Gabelung, auch für den Eintrag, den `cc_supersede_block` in SQL schreibt.
+   Nur unter READ COMMITTED; eine andere Isolationsstufe wird beim Commit abgewiesen. Zweite Wand: Primärschlüssel auf
+   `seq`, `prev_hash` eindeutig.
+3. **Die Anwendung schreibt kein Glied:** nur SELECT auf `audit_chain`; der Trigger ist SECURITY DEFINER. Die Kette ist
+   selbst nur anhängbar, ihr Fremdschlüssel hält Einträge fest.
+4. **Läufe werden versiegelt, nicht verkettet.** Ihre Zeilen ändern sich nach dem Ende mit Absicht (Löschlauf). Jedes
+   Laufende schreibt `workflow.run_sealed` mit SHA-256 der Spur und des Inhalts (`kernel/digest.py`). Zur Spur gehören
+   die Unterschriften an den Gates und die Unterschriftsanforderungen (CHY-280 bis CHY-282, seit dem Zusammenführen
+   am 01.12.2026, Form 1); der Eintrag selbst trägt keinen Namen. Geleerter Inhalt
+   und gelöschte Läufe sind nur in Ordnung, wenn ein Löschlauf oder ein Ablauf sie nennt (CHY-285: Lauf-IDs im
+   Löschlauf).
+5. **`cc verify`** rechnet beides in Python aus den Zeilen nach, nicht mit der SQL-Funktion: eine ausgetauschte Funktion
+   in der Datenbank könnte sonst alte Hashes liefern. Ein Schnappschuss (REPEATABLE READ, nur lesend), Bericht als Text
+   oder JSON, Exit-Code, jede Prüfung als `audit_chain.verified` im Log.
+6. **Anker: Kopf-Hash nach außen** (E2), kein HMAC. `cc verify` gibt `seq:hash` aus und sendet ihn mit `--notify` an
+   ntfy; das Export-Manifest (CHY-289) trägt ihn. `--expect seq:hash` prüft gegen einen früher entnommenen Kopf.
+
+**Konsequenzen:**
+
+- Ohne Anker zeigt die Kette Beschädigung und plumpe Eingriffe, nicht einen sorgfältigen: Wer einen Eintrag ändern
+  kann, kann die Kette danach neu berechnen. Erst gegen einen außerhalb aufbewahrten Kopf fällt jede Änderung auf.
+  Verhindern lässt sie sich durch den Superuser auch dann nicht. Aufbewahrung der Köpfe ist Sache des Betreibers
+  (REQ-AUDIT-010).
+- Jede Transaktion mit Audit-Eintrag reiht sich beim Commit ein (Sperre über Trigger und Commit). Für die erwartete Last
+  unkritisch; ein `SET CONSTRAINTS … IMMEDIATE` würde die Sperre vorziehen und ist zu vermeiden.
+- Eine neue Spalte in `audit_log` oder in den Lauftabellen, und eine neue Lauftabelle, braucht eine neue Form oder
+  einen genannten Grund (`NOT_SEALED`, `TABLES_NOT_SEALED`); Wächtertests erzwingen die Entscheidung.
+- Der Klarname einer Unterschrift steht in der versiegelten Spur. Ihn nach dem Laufende zu leeren (offene Frage aus
+  CHY-281 zu Art. 17), zeigte `cc verify` als geänderte Spur, solange die Prüfung das nicht wie einen Löschlauf
+  verbucht.
+- Bekommt das Audit-Log eine Frist (CHY-242), braucht die Kette einen neuen Anfang.
+
+**Betrifft:** CHY-290, CHY-281, CHY-242, CHY-285, CHY-287, CHY-289, CHY-350, CHY-351, CHY-352, ADR-009, ADR-046, ADR-050
 
 ---
 

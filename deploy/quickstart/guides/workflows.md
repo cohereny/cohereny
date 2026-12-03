@@ -45,8 +45,11 @@ answered — the same split `/v1/complete` makes.
 
 A step that reads from several steps should say that it waits for all of them —
 `"join_policy": "wait_all"`. Without it, it starts as soon as the first one has finished
-and reads the others as missing. A dotted target collects several values into one
-object:
+and reads the others as missing. It waits for every branch that leads into it, so
+every one of them has to be taken: where a condition decides between branches and only
+one arrives, use `wait_any` or `first_wins`. A run that is left with work waiting at a
+`wait_all` step ends as `failed` and names the step and the branches it waited for. A
+dotted target collects several values into one object:
 
 ```json
 {"node_ref": "risk", "node_type": "llm_call", "task_type": "rate_risk",
@@ -120,7 +123,10 @@ The result is the node's output as `data`, like a checked answer, so an edge rea
 `kpis`) and `banking.anomalies@1` (reads `ratios`).
 
 A missing figure, a value that is not a number, or a denominator of 0 **fails the
-step** — there is no 0 for a figure that was not there. A function the code does not
+step** — there is no 0 for a figure that was not there. So does a result that is not a
+finite number (figures so large that a difference overflows): the run fails naming the
+field, e.g. `data.verschuldungsgrad is not a finite number`, never the value. That holds
+for every node's output, not only a computed one. A function the code does not
 have refuses the activation (`unknown_function`). A changed calculation is a new
 version, so a released workflow keeps computing what it was reviewed against.
 
@@ -196,7 +202,9 @@ curl -s -X PUT $API/v1/workflows/$WF -H "Authorization: Bearer $REVIEW" \
 
 `validate` lists what is wrong — a missing mandatory node, a loop without a limit, a
 path from a model call that bypasses the review — and activation refuses the same list. A draft cannot be
-run.
+run. Under `warnings` it lists what it does not refuse but a run may fail on:
+`join_may_never_fire`, a `wait_all` step with a branch that may not be taken. Activation
+records the warnings in its audit entry.
 
 ## Running one
 
@@ -208,16 +216,31 @@ it has document nodes ([above](#documents)). Then:
 - Who sees a run: whoever started it, members of the workflow's scope and of the
   scopes above (`POST /v1/scopes/{id}/members`), and `admin`. Everyone else gets 404.
 - `GET /v1/workflows/runs/{run_id}/nodes` — what each step produced, in order; for an
-  `llm_call` the answer under `output.content`. **Read this before deciding.**
+  `llm_call` the answer under `output.content`; at a gate its `input` — what is decided
+  on —, `input_sha256` and the decisions cast there under `signatures`
+  ([below](#the-decision-as-a-signature)). **Read this before deciding.**
 - `POST /v1/workflows/runs/{run_id}/resolve` — the same with the names in place of the
   placeholders (below), for whoever started the run and, from `reviewer` up, whoever sees
   it. Every call is audited.
 - `POST /v1/workflows/runs/{run_id}/oversight` with `{"decision": "approved"}` or
-  `"rejected"`, and a `reason` — needs the `reviewer` role. A rejection ends the run.
+  `"rejected"`, and a `reason` — needs the `reviewer` role. A rejection ends the run as
+  `rejected`; the gate itself shows as `complete` with `{"decision": "rejected", "reason": …}`
+  in `…/nodes` — a decision, not a failed step. Send the gate's `input_sha256` as
+  `"content_sha256"`: a decision on another input than the gate holds is refused (409); in a
+  scope in GxP mode it is required. `area` only at a gate with areas ([below](#areas));
+  anywhere else it is refused with 422.
 - `POST /v1/workflows/runs/{run_id}/cancel`, optionally with `{"reason": "…"}` — stops a
   run that has not finished, for whoever started it and, from `reviewer` up, whoever sees
   it. The run ends as `cancelled`, not as a rejection.
-- `GET /v1/audit-log?target=workflow_run:<run_id>` — the record of it.
+- `GET /v1/audit-log?target=workflow_run:<run_id>` — the record of it, with names next to
+  the ids. Narrow it with `action=…` (repeatable), `since=`/`until=` (with time zone) and
+  `reason_contains=`; `order=oldest_first` reads it from the start, `after=<entry id>`
+  continues a page. `GET /v1/audit-log/export?format=csv` (or `jsonl`) with the same filters
+  gives all of it as one file — the export is itself recorded.
+- `GET /v1/workflows/runs` — the runs you see, newest first, without their content.
+  `status=failed&status=rejected&status=expired` finds those that did not end as planned;
+  `workflow_id=`, `since=`/`until=` and `after=<run id>` narrow and page. `started_by=` is
+  for your own id; somebody else's runs by starter only for `admin`.
 
 Names that must not reach the model go into the input under `identifiers_to_redact`,
 by category: `{"input_data": {"message": "…", "identifiers_to_redact": {"PERSON":
@@ -266,6 +289,96 @@ every gate. Two or more [areas](#areas) count as `four_eyes`.
 
 `risk_classification`, a free object, is read by nothing and deprecated; `risk_class`
 replaces it.
+
+### Who decides
+
+`reviewer` and above, and only who may see the run. Three more rules look at how close the
+person is to the result:
+
+- **A technical account never decides** — not at a gate, not on a sample (an account in the
+  identity-provider group `chy-service-accounts`, [SECURITY.md](../../../SECURITY.md)).
+- **Whoever started the run.** Their approval goes through and is marked: the audit entry
+  `workflow.run_oversight_decided` says `"self_approved": true`, the application log
+  carries a warning, and the response the header `Cohereny-Notice`. A rejection by the
+  starter is not marked. For a run a `sub_workflow` node started, whoever started a run
+  above it counts as well.
+- **In a scope in GxP mode** (`GET /v1/scopes/{scope_id}/gxp-mode`; how it is switched on
+  is in [SECURITY.md](../../../SECURITY.md)) the starter is
+  refused instead (403), whatever the decision — to stop your own run, cancel it — and so
+  is every `admin`, also one who is a reviewer besides. The mode is read when the decision
+  is taken: a run already waiting when the scope was switched on is decided under it. A
+  GxP scope therefore needs reviewers who are neither its admins nor the people who start
+  its runs; with nobody left to decide, the gate ends by its time limit
+  ([below](#gates-nobody-decides)).
+
+The same three rules hold for a sample ([next section](#checked-afterwards)), where
+"started the run" also means "made the direct call" and the marked verdict is `confirmed`.
+
+### The decision as a signature
+
+Every decision at a gate is bound to what it was given on: the vote keeps the SHA-256 of the
+gate's input as the run stored it when it reached the gate, with placeholders — the `input`
+and `input_sha256` that `GET …/nodes` shows at the gate. Send that value as
+`content_sha256` with the decision. A different one is refused with 409: the gate holds
+another input than the one read — the run escalated to the next gate meanwhile, say.
+
+In a scope in GxP mode a decision is an electronic signature (21 CFR Part 11):
+
+- **The gate says what it means.** `"signature_meaning"` on the `human_review` node —
+  `review`, `approval` or `responsibility` — is fixed for everyone who decides there and is
+  part of the released version. In a GxP scope a gate without it is not activated
+  (`gate_without_signature_meaning`), and at a version released before the scope was
+  switched on a decision is refused (409) until a new version sets it.
+- **The decision names what it signs.** Without `content_sha256` it is refused (422).
+- **The token names the person.** The full name is the `name` claim of the access token;
+  without it the decision is refused (403), never signed with the username instead. In the
+  reference installation Authentik's access token carries it; another identity provider
+  may need a claim mapping.
+- **What is kept.** Full name, username and role as they are at that moment, the meaning,
+  the time with its zone and the checksum — in the vote. The audit entry
+  `workflow.run_oversight_decided` carries the meaning, the checksum and
+  `"electronic_signature": true`, not the name: the log is kept for good and stays
+  pseudonymous.
+
+`GET …/nodes` lists the decisions at a gate under `signatures` and recomputes the checksum on
+every reading. `content_state` is `valid`, `content_changed`, `content_purged` — the run's
+content period has ended — or `not_bound`, a decision from before the checksum was kept;
+`signed` is true only for a signature whose input is unchanged. **A signed input that
+changed afterwards reads as unsigned.** Outside GxP mode a decision keeps the checksum and
+the meaning, and no name.
+
+#### A sign-in of its own for every signature
+
+In a scope in GxP mode the token of the session does not sign. Every signature needs an
+authentication at the identity provider made for it (21 CFR 11.200(a)(1); CHY-280), and the
+API checks that itself, from the access token's `auth_time`. Three steps:
+
+1. **Ask to sign.** `POST /v1/workflows/runs/{run_id}/signing-requests` with
+   `{"decision": "approved", "content_sha256": "<the gate's input_sha256>"}` — answered with
+   201, the request's `id`, `requested_at`, `expires_at` (five minutes later), the gate's
+   `meaning`, and `"prompt": "login"`, `"max_age": 0`. Whatever the decision would refuse —
+   the role, a technical account, the starter or `admin`, another checksum, no meaning, no
+   name — is refused here already. Outside GxP mode there is nothing to sign (409).
+2. **Sign in again** at the identity provider with `prompt=login` in the authorization
+   request. Send `max_age=0` as well; Authentik ignores it (measured 17.11.2026) and asks
+   again only on `prompt=login`. Renewing the token does not help: a renewed token keeps the
+   time of the old sign-in.
+3. **Decide** with the new token: `POST …/oversight` as above, plus
+   `"signing_request": "<id>"`.
+
+The decision counts only if the token's `auth_time` is at or after `requested_at`, before
+`expires_at`, for this person, gate, decision and checksum, and if that sign-in has not
+signed anything else. Otherwise the answer is 401 with
+`WWW-Authenticate: Bearer error="insufficient_user_authentication", …, max_age="0"`, and
+`shortfall` in the body says what was missing (`signed_in_before_request` for the session's
+token). The remedy is always the same three steps. The vote keeps the sign-in's time, `amr`
+and `acr`, and `GET …/nodes` shows them with the signature; the audit entries
+`workflow.signing_requested` and `workflow.run_oversight_decided` name the same request.
+
+Locally, `scripts/dev_issuer.py` puts `auth_time`, `amr` and `acr` into every token, and
+every token is a sign-in of its own: ask for a new one after the signing request. The
+identity provider's clock and the database's have to agree; a sign-in more than five
+seconds in the future is refused.
 
 ### Checked afterwards
 
@@ -342,6 +455,16 @@ operator's timer ([README](../../../README.md#retention)), ends or escalates it:
   content is cleared at once. This holds for a gate that would escalate as well: an
   escalation would only keep the content waiting longer.
 
+A run can also stop where no gate is: when the API process ends while a step is running —
+a deploy during a model call — nothing continues the run, and it stays `running`.
+`cc runs reap`, from the same timer, ends it as `failed` once no step of it has started or
+ended for six hours (`--older-than-hours`, at least one), with the reason "the process
+running this run did not return" on the run and the step (CHY-326). Its content is cleared
+at once if the content period has passed since that last sign of life; otherwise the purge
+clears it with the period, like every failed run. A run is not resumed: its step may have had
+effects, and calling the model a second time is not the same step. Start the run again if
+it is still wanted — or deploy when no run is under way.
+
 Both are audited (`workflow.run_expired`, `workflow.run_escalated`) without a person — none
 acted. A decision made in the meantime stands.
 
@@ -376,8 +499,12 @@ answer checked against a schema, `content` for the text as it came:
 ```
 
 Operators: `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `in`, `contains`, `exists`; combined
-with `all`, `any` and `not`. An edge back to an earlier node is a loop and needs a
-`loop_limit`.
+with `all`, `any` and `not`. Values that cannot be compared — a number against text, or
+`in` with a text where a list was meant (`"value": "low,medium"`) — make a condition that
+does not hold; the run takes the `default` edge or fails for want of one. Write `in` with a
+list: `"value": ["low", "medium"]`. An edge back to an earlier node is a loop and needs a
+`loop_limit`. That limit is the only bound of a loop: a run may take as many rounds as its
+nodes and limits allow.
 
 ### A loop that runs out
 
@@ -401,3 +528,84 @@ the budget spent — so the run says so:
 
 A loop that runs out with no other way on — no `default`, nothing else running — ends the
 run as `failed`, naming the edge and its limit. It used to end as `complete`.
+
+## A new version of a released workflow
+
+A released workflow does not change — not through the API and not in the database: its
+nodes, edges, name and risk class are frozen the moment it leaves the draft. What changes is
+the next version:
+
+```bash
+curl -s -X POST $API/v1/workflows/$WORKFLOW/versions -H "Authorization: Bearer $AUTHOR" \
+  -H 'Content-Type: application/json' -d '{"reason": "shorter draft"}'
+```
+
+The answer is a draft with the whole graph copied — new ids, the same `node_ref`s — and the
+next version number. Rebuild it like any draft: `POST …/nodes`, `PUT …/nodes/{node_id}` replaces a
+node (the whole node, its ref excepted), `DELETE …/nodes/{node_id}` removes one with every edge into
+or out of it, `POST` and `DELETE …/connections`. A draft that loses a step it needs — the gate, say —
+is refused at activation, not while you rebuild it. Then release it as
+usual with `PUT $API/v1/workflows/$V2 {"status": "active"}`: the version that was active is
+retired in the same step, runs that are under way finish on the version they started on, and
+the audit log holds two entries — `workflow.deprecated` on the old version, naming its
+successor, and `workflow.activated` on the new one with the SHA-256 of the definition that was
+validated. Activating releases a change, so a person does it: a technical account (group
+`chy-service-accounts`) is refused with `403`. A retired version is not reactivated; make a new
+version from it instead.
+
+In a scope in GxP mode a second person releases (CHY-338). Whoever made the version — created
+the workflow or the copy — or changed its graph while it was a draft gets `403` on
+`{"status": "active"}`, and so does every `admin`; somebody of role `reviewer` or `architect`
+who did neither activates it. The author of version 1 may release version 2 if they did not
+touch it: each version has its own authors. Outside GxP mode an author may still release their
+own version, and `workflow.activated` then says `"self_approved": true`. The `reason` is required there as well
+([below](#in-a-scope-in-gxp-mode)).
+
+One draft per workflow at a time: a second `POST …/versions` answers `409` until the draft is
+released or retired. `GET …/versions` lists every version of the workflow, oldest first;
+`GET …/compare/{other_workflow_id}` says what differs between two of them, node by node and
+edge by edge, and whether their definitions are identical.
+
+## In a scope in GxP mode
+
+A scope that two people switched into GxP mode (`POST /v1/scopes/{scope_id}/gxp-mode/request`,
+then `…/approval` by someone else) holds every scope below it to two things.
+
+**A reason at every decision.** These answer `422` without a `reason` — an empty one or
+blanks do not count:
+
+| What | Where the reason goes |
+|---|---|
+| `POST …/runs/{run_id}/oversight`, approved or rejected | with the vote, as content of the run |
+| `POST …/runs/{run_id}/cancel` | the run's `error_message`, as content of the run |
+| `POST /v1/samples/{sample_id}/verdict`, confirmed or objected | with the sample, as content |
+| `POST /v1/workflows/{id}/versions` | the audit log |
+| `PATCH /v1/blocks/{block_id}` on a published block (`change_reason`) | the audit log |
+| `PUT` and `DELETE /v1/admin/retention/{class}` (`reason`; on `DELETE` a query parameter) | the audit log |
+
+Content of the run is stored with the run's placeholders and cleared with its content
+period; the audit entry says `reason_given` and no more. A reason for the audit log is kept
+for good: write no personal data into it — an e-mail address, a phone number or an IBAN in
+it is refused with `422`, a name is not detected.
+
+**Periods somebody set.** There is no minimum number of days; what is refused is the
+default nobody chose:
+
+```bash
+# before the first workflow is activated there — or before the scope is switched on,
+# if one is active already
+ADMIN=$(token admin admin)
+curl -s -X PUT $API/v1/admin/retention/run_trace -H "Authorization: Bearer $ADMIN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"scope_id\": \"$SCOPE\", \"keep_days\": 3650, \"reason\": \"retention schedule\"}"
+curl -s -X PUT $API/v1/admin/retention/run_content -H "Authorization: Bearer $ADMIN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"scope_id\": \"$SCOPE\", \"keep_days\": 3650, \"reason\": \"retention schedule\"}"
+```
+
+The trace first: it is never kept for less time than the content, and setting the content
+above it answers `409`. So does activating a workflow while `run_content` is still the
+shipped 30 days, switching a scope on over such a workflow, and shortening either period
+while a workflow is active — lengthening is always taken. `GET
+/v1/admin/retention?scope_id=$SCOPE` shows what applies and, under
+`effective_is_shipped_default`, whether anybody set it.

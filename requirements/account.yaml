@@ -1,0 +1,73 @@
+# Requirements of the account review (CHY-288). See gate.yaml for the rules of this
+# file format; scripts/requirements.py reads it.
+function:
+  en: Account review
+  de: Benutzerbericht
+requirements:
+  - id: REQ-ACCOUNT-001
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        The account report lists every account with its id, user name, installation
+        role and whether it is a technical account, every scope membership and
+        review-area membership with when and by whom it was granted and revoked —
+        revoked ones included — and every change to the account and its memberships
+        with who made it; an account erased under GDPR Art. 17 is listed without a
+        name. Each account carries its last request to Cohereny, reading included, to
+        within an hour and named as such, not as the last sign-in at the identity
+        provider; the application may note that time but not change when an account
+        was created, and an erasure removes it. It is available as JSON and as CSV.
+      de: >-
+        Der Benutzerbericht führt jedes Konto mit Kennung, Benutzername,
+        Installationsrolle und dem Merkmal „technisches Konto“, jede Mitgliedschaft in
+        Bereichen und Prüfbereichen mit Zeitpunkt und Person von Erteilung und Entzug —
+        entzogene eingeschlossen — und jede Änderung am Konto und an seinen
+        Mitgliedschaften mit der Person, die sie vorgenommen hat; ein nach Art. 17
+        DSGVO gelöschtes Konto steht ohne Namen darin. Zu jedem Konto steht seine letzte
+        Anfrage an Cohereny, lesende eingeschlossen, auf eine Stunde genau und als solche
+        benannt, nicht als letzte Anmeldung beim Identity Provider; die Anwendung darf
+        diesen Zeitpunkt vermerken, aber nicht ändern, wann ein Konto angelegt wurde,
+        und eine Löschung entfernt ihn. Er liegt als JSON und als CSV vor.
+    regulation: "PIC/S PI 041-1 §9.5 item 1; EU GMP Annex 11 draft (2025) §11.11; FDA Data Integrity Q&A (2018) Q4"
+    catalog: [EU-129, US-013]
+    design: [module kernel/account_report.py, module api/v1/admin.py, migration 051, migration 056, module kernel/identity.py]
+    tickets: [CHY-288]
+
+  - id: REQ-ACCOUNT-002
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        Only `admin` takes the account report, and never a technical account; every
+        retrieval is recorded in the audit trail with who took it, the format and the
+        number of accounts, before any of it is returned.
+      de: >-
+        Den Benutzerbericht erhält nur `admin`, nie ein technisches Konto; jeder Abruf
+        wird im Audit-Trail mit Person, Format und Zahl der Konten aufgezeichnet,
+        bevor etwas davon herausgegeben wird.
+    regulation: "GDPR Art. 25(2)"
+    design: [module kernel/account_report.py]
+    tickets: [CHY-288]
+
+  - id: REQ-ACCOUNT-003
+    status: active
+    criticality: critical
+    verification: operator
+    text:
+      en: >-
+        The operator reconciles the account report with the identity provider's list
+        of accounts at each periodic review: the identity provider decides who can sign
+        in, and an account removed there keeps its last role in Cohereny until it is
+        erased.
+      de: >-
+        Der Betreiber gleicht den Benutzerbericht bei jeder periodischen Überprüfung mit
+        der Kontenliste des Identity Providers ab: Der Identity Provider entscheidet,
+        wer sich anmelden kann, und ein dort entferntes Konto behält in Cohereny seine
+        letzte Rolle, bis es gelöscht wird.
+    regulation: "PIC/S PI 041-1 §9.5 item 1"
+    catalog: [EU-129]
+    design: [module kernel/identity.py, module kernel/account_report.py]
+    tickets: [CHY-288]

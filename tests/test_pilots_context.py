@@ -67,7 +67,8 @@ class TestDisposition:
         assert rules.plan_disposition(status="complete", in_flight=True) is Disposition.DELETE
 
     def test_a_gated_run_releases_the_gate(self):
-        assert (rules.plan_disposition(status="awaiting_oversight", in_flight=True)
+        assert (rules.plan_disposition(status="awaiting_oversight", in_flight=True,
+                                       gate_open=True)
                 is Disposition.RELEASE_GATE)
 
     def test_a_tracked_run_is_signalled(self):
@@ -83,10 +84,41 @@ class TestDisposition:
         assert (rules.plan_disposition(status="running", in_flight=False)
                 is Disposition.MARK_FAILED)
 
-    def test_pending_without_a_thread_is_refused(self):
+    @pytest.mark.req("REQ-RUN-007")
+    def test_pending_without_a_thread_is_marked_failed(self):
+        """A run accepted but never started, and no thread knows it: the
+        process restarted before it began. Until CHY-326 this was refused
+        (409) — the run could be neither cancelled nor deleted, and the purge
+        leaves unfinished pilot runs alone (R9-07)."""
+        assert (rules.plan_disposition(status="pending", in_flight=False)
+                is Disposition.MARK_FAILED)
+
+    def test_pending_with_a_thread_is_signalled(self):
+        assert (rules.plan_disposition(status="pending", in_flight=True)
+                is Disposition.CANCEL_IN_FLIGHT)
+
+    @pytest.mark.req("REQ-RUN-007")
+    def test_a_gate_this_process_does_not_hold_is_marked_failed_at_once(self):
+        """`awaiting_oversight` in the database, no gate in this process: it
+        restarted. Releasing a gate nobody waits at set the run back to
+        `running` and answered "cancelling"; a second DELETE was needed to end
+        it (R9-07). Now the first one does."""
+        assert (rules.plan_disposition(status="awaiting_oversight", in_flight=False,
+                                       gate_open=False)
+                is Disposition.MARK_FAILED)
+
+    def test_a_thread_without_its_gate_is_signalled(self):
+        """A thread is tracked but holds no gate: it has not reached it yet, or
+        has just left it. Signalled — marking a live thread's run failed would
+        let it write on into an ended run."""
+        assert (rules.plan_disposition(status="awaiting_oversight", in_flight=True,
+                                       gate_open=False)
+                is Disposition.CANCEL_IN_FLIGHT)
+
+    def test_a_state_nobody_knows_is_refused(self):
         with pytest.raises(RunNotCancellable) as e:
-            rules.plan_disposition(status="pending", in_flight=False)
-        assert e.value.status == "pending"
+            rules.plan_disposition(status="paused", in_flight=False)
+        assert e.value.status == "paused"
 
 
 class TestOwnership:

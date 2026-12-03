@@ -30,24 +30,32 @@ from __future__ import annotations
 import typing
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
 
-from contexts.orchestration import runner, service
+from contexts.orchestration import runner, seal, service
 from contexts.orchestration.errors import (
     DocumentAlreadyReceived,
     NodeExecutionFailed,
     NodeTypeNotExecutable,
     OversightGateMissing,
+    ReviewAreaNotAtGate,
     ReviewerAlreadyDecided,
     RunAlreadyFinished,
+    RunDidNotSettle,
     RunNotAwaitingOversight,
     ServiceAccountMayNotDecide,
 )
 from contexts.orchestration.execution import ExecutorRegistry, NodeContext, NodeResult
-from contexts.orchestration.schema import OversightDecision, RunCancelRequest, RunStatus
+from contexts.orchestration.schema import (
+    OversightDecision,
+    RunCancelRequest,
+    RunStatus,
+    SigningRequestCreate,
+)
 from kernel import mapping_cipher
 from kernel.redaction import RedactionPolicy
 from tests.conftest import stub_user
@@ -79,11 +87,17 @@ class FakeDb:
     #: for what it was drawn with; the tests of the minimum set them otherwise.
     data_class: str = "internal"
     risk_class: str | None = "limited"
+    #: Whether the workflow's scope is in GxP mode (CHY-279) — off unless a
+    #: test of who may decide switches it on, also while a run waits (E5).
+    gxp_mode: bool = False
     #: Audit entries, as `audit_log` — the engine writes one when a run
     #: reaches a gate (CHY-223).
     audits: list[dict] = field(default_factory=list)
     #: Passes of sample gates drawn for review, as `review_samples` (045).
     samples: list[dict] = field(default_factory=list)
+    #: Signing requests, as `signing_requests` (054, CHY-280). Times from the
+    #: test's clock, which stands in for the database's.
+    signing_requests: list[dict] = field(default_factory=list)
 
     def install(self, monkeypatch) -> None:
         """Replace the store module's functions, keeping their signatures."""
@@ -125,6 +139,12 @@ class FakeDb:
             for row in self.executions:
                 if row["id"] == execution_id:
                     row.update(status="failed", error_message=error)
+
+        async def execution_running(_conn, execution_id):
+            # Asked before a result is written (CHY-326): only an execution
+            # nobody ended meanwhile takes one.
+            return any(row["id"] == execution_id and row["status"] == "running"
+                       for row in self.executions)
 
         async def cancel_open_executions(_conn, run_id, reason):
             stopped = []
@@ -181,6 +201,17 @@ class FakeDb:
         async def data_class(_conn, _scope_id):
             return self.data_class
 
+        async def gxp_mode(_conn, _scope_id):
+            return self.gxp_mode
+
+        async def run_line(_conn, run_id):
+            """The run and the runs above it, as the recursive query returns them."""
+            line = []
+            while run_id in self.runs:
+                line.append(self.runs[run_id])
+                run_id = self.runs[run_id]["parent_run_id"]
+            return line
+
         async def set_review_level(_conn, execution_id, level):
             next(e for e in self.executions if e["id"] == execution_id)["review_level"] = level
 
@@ -216,7 +247,37 @@ class FakeDb:
                    for v in self.votes):
                 raise ReviewerAlreadyDecided(vote.actor_id)
             self.votes.append({"execution_id": execution_id, "actor_id": vote.actor_id,
-                               "decision": vote.decision, "reason": vote.reason})
+                               "decision": vote.decision, "reason": vote.reason,
+                               # The signature of migration 053 (CHY-281, CHY-282).
+                               "meaning": vote.meaning,
+                               "content_sha256": vote.content_sha256,
+                               "signer": vote.signer,
+                               # Its sign-in, migration 054 (CHY-280).
+                               "reauthentication": vote.reauthentication})
+
+        async def open_signing_request(_conn, execution_id, vote, lifetime):
+            """A row of `signing_requests`, with the gate's ref as the join adds it."""
+            execution = next(e for e in self.executions if e["id"] == execution_id)
+            node = next(n for n in self.nodes if n["id"] == execution["node_id"])
+            now = datetime.now(UTC)
+            row = {"id": uuid4(), "execution_id": execution_id, "actor_id": vote.actor_id,
+                   "decision": vote.decision, "content_sha256": vote.content_sha256,
+                   "requested_at": now, "expires_at": now + lifetime}
+            self.signing_requests.append(row)
+            return {**row, "node_ref": node["node_ref"]}
+
+        async def signing_request(_conn, request_id):
+            """The request with the clock's time now, as the query reads it."""
+            row = next((r for r in self.signing_requests if r["id"] == request_id), None)
+            return None if row is None else {**row, "now": datetime.now(UTC)}
+
+        async def gate_to_sign(_conn, execution_id):
+            """The gate's stored input, its meaning and its ref, as the join does."""
+            execution = next(e for e in self.executions if e["id"] == execution_id)
+            node = next(n for n in self.nodes if n["id"] == execution["node_id"])
+            return {"input_data": execution["input_data"],
+                    "signature_meaning": node.get("signature_meaning"),
+                    "node_ref": node["node_ref"]}
 
         async def approvals(_conn, execution_id):
             return sum(1 for v in self.votes
@@ -256,18 +317,49 @@ class FakeDb:
             row.update(status="running")
             return row
 
+        async def run_record(_conn, run_id):
+            """What the seal reads at a run's end (CHY-290): every sealed column,
+            None where these doubles keep no value. Whether a seal and the rows
+            agree is shown against PostgreSQL (tests/integration/test_run_seal_db.py)."""
+            if run_id not in self.runs:
+                return None
+
+            def full(table, row):
+                columns = seal.SEALED[table]
+                return {c: row.get(c) for c in (*columns.trace, *columns.content,
+                                                 *seal.NOT_SEALED.get(table, {}))}
+
+            runs = [e for e in self.executions if e["run_id"] == run_id]
+            ids = {e["id"] for e in runs}
+            return {
+                "workflow_runs": [full("workflow_runs", {"id": run_id, **self.runs[run_id]})],
+                "node_executions": [full("node_executions", e) for e in runs],
+                "review_votes": [full("review_votes", v) for v in self.votes
+                                 if v["execution_id"] in ids],
+                "signing_requests": [full("signing_requests", r) for r in self.signing_requests
+                                     if r["execution_id"] in ids],
+                "workflow_run_documents": [full("workflow_run_documents", d)
+                                           for d in self.documents if d["run_id"] == run_id],
+                "loop_counters": [{"connection_id": c, "traversals": n, "run_id": r}
+                                  for (r, c), n in self.traversals.items() if r == run_id],
+            }
+
         for name, fn in (
             ("review_role", review_role), ("review_areas", review_areas),
-            ("record_vote", record_vote),
+            ("record_vote", record_vote), ("gate_to_sign", gate_to_sign),
+            ("open_signing_request", open_signing_request),
+            ("signing_request", signing_request),
             ("approvals", approvals),
             ("nodes", nodes), ("connections", connections), ("lock_run", lock_run),
             ("executions", executions), ("traversals", traversal_rows),
             ("start_execution", start_execution),
             ("complete_execution", complete_execution), ("fail_execution", fail_execution),
             ("cancel_open_executions", cancel_open_executions),
+            ("execution_running", execution_running),
             ("record_traversals", record_traversals), ("set_run_status", set_run_status),
             ("node_details", node_details), ("predecessor_outputs", predecessor_outputs),
             ("workflow", workflow), ("data_class", data_class),
+            ("gxp_mode", gxp_mode), ("run_line", run_line),
             ("set_review_level", set_review_level), ("review_level", review_level),
             ("review_sample_rate", review_sample_rate), ("insert_sample", insert_sample),
             # No SQL, so no lock to take: a lock is shown against PostgreSQL
@@ -276,7 +368,7 @@ class FakeDb:
             ("insert_pii_mapping", write_pii_mapping), ("update_pii_mapping", write_pii_mapping),
             ("document_nodes", document_nodes), ("run_documents", run_documents),
             ("run_document", run_document), ("insert_document", insert_document),
-            ("start_waiting_run", start_waiting_run),
+            ("start_waiting_run", start_waiting_run), ("run_record", run_record),
             # Reading without the lock reads the same rows.
             ("run", lock_run),
         ):
@@ -431,6 +523,7 @@ async def test_a_failing_node_stops_the_run_with_its_message(monkeypatch):
     assert "llm_call" in db.runs[run_id]["error_message"]
 
 
+@pytest.mark.req("REQ-RUN-001")
 async def test_a_foreign_exception_ends_the_run_instead_of_leaving_it_running(monkeypatch):
     """Found in CHY-145, shown before the fix with exactly this setup.
 
@@ -751,6 +844,51 @@ class TestOversight:
         assert db.runs[run_id]["error_message"] == "numbers look wrong"
         assert result.executed == ()
 
+    @pytest.mark.req("REQ-GATE-009")
+    async def test_a_rejection_completes_the_gate_as_a_decision(self, monkeypatch):
+        """The gate's execution says the same as the run: decided, not broken
+        (CHY-328, R3-03).
+
+        Until 2026-11-17 the run ended `rejected` while its gate execution was
+        `failed`, the reason in `error_message` — what `GET …/nodes` showed, and
+        what a count of failed steps (ADR-044, way 3) would have counted as an
+        incident. The test above looked at the run only. The reason stays with
+        the gate, in its output: the same content column class, purged and
+        resolved alike (E7).
+        """
+        db, run_id, gate = await _at_the_gate(monkeypatch)
+        await service.record_oversight(
+            _NullPool(), _caller(), run_id,
+            OversightDecision(decision="rejected", reason="numbers look wrong"),
+            engine=_engine(),
+        )
+        [execution] = [e for e in db.executions if e["node_id"] == gate["id"]]
+        assert execution["status"] == "complete"
+        assert execution["output_data"] == {"decision": "rejected",
+                                            "reason": "numbers look wrong"}
+        assert execution.get("error_message") is None
+
+    @pytest.mark.req("REQ-GATE-010")
+    async def test_an_area_named_at_a_gate_without_areas_is_refused(self, monkeypatch):
+        """A vote for an area the gate does not ask for is refused — also where
+        the gate asks for none (CHY-328, R3-04).
+
+        Until 2026-11-17 the area was read only at gates with areas; here it was
+        accepted and had no effect, and the reviewer could believe they had
+        voted for it (ADR-032: a record holds only what took effect). Refused
+        before the vote is written: nothing recorded, nothing audited.
+        """
+        db, run_id, gate = await _at_the_gate(monkeypatch)
+        with pytest.raises(ReviewAreaNotAtGate):
+            await service.record_oversight(
+                _NullPool(), _caller(), run_id,
+                OversightDecision(decision="approved", area="markt"), engine=_engine(),
+            )
+        assert db.votes == []
+        assert db.runs[run_id]["status"] == "awaiting_oversight"
+        assert [e["status"] for e in db.executions if e["node_id"] == gate["id"]] == ["running"]
+        assert not [a for a in db.audits if a["action"] == service.ACTION_RUN_OVERSIGHT]
+
     async def test_a_decision_for_a_run_that_is_not_waiting_is_refused(self, monkeypatch):
         """A decision recorded against a run that already moved on is recorded
         against nothing."""
@@ -849,6 +987,80 @@ class TestCancel:
         assert db.runs[run_id]["status"] == "complete"
 
 
+class TestTakenForDead:
+    """The reaper ended a run whose process it took for dead (CHY-326), and
+    the process answers after all. The run has ended once; neither the late
+    answer nor a late failure may write over that end. Without the check of
+    the execution in `_locked_unless_stopped` the first ends with the
+    execution `complete` and the next node run, the second with a second
+    failure written over the first."""
+
+    @staticmethod
+    def _reaped_executor(db: FakeDb, run_id: UUID, *, then_fail: bool):
+        """A node during which the reaper ends the run, as `_reap` leaves it."""
+        async def work(ctx: NodeContext) -> NodeResult:
+            db.runs[run_id].update(status="failed", error_message="did not return")
+            for row in db.executions:
+                if row["run_id"] == run_id and row["status"] == "running":
+                    row.update(status="failed", error_message="did not return")
+            if then_fail:
+                raise NodeExecutionFailed(ctx.node_ref, "model refused")
+            return NodeResult(output={"late": True})
+        return work
+
+    @pytest.mark.req("REQ-RUN-006")
+    async def test_a_late_answer_is_dropped(self, monkeypatch):
+        a, b = _node("a"), _node("b")
+        db = FakeDb(nodes=[a, b], connections=[_conn_row(a, b)])
+        db.install(monkeypatch)
+        run_id = _run(db)
+        registry = ExecutorRegistry({"tool_call": self._reaped_executor(db, run_id,
+                                                                        then_fail=False)})
+
+        result = await service.advance_run(_NullPool(), run_id, registry=registry)
+
+        assert result.run.status == "failed"
+        assert result.executed == ("a",), "b never starts"
+        assert [(e["status"], e["output_data"]) for e in db.executions] == [("failed", None)]
+
+    @pytest.mark.req("REQ-RUN-006")
+    async def test_a_late_failure_does_not_fail_it_again(self, monkeypatch):
+        a = _node("a")
+        db = FakeDb(nodes=[a])
+        db.install(monkeypatch)
+        run_id = _run(db)
+        registry = ExecutorRegistry({"tool_call": self._reaped_executor(db, run_id,
+                                                                        then_fail=True)})
+
+        await service.advance_run(_NullPool(), run_id, registry=registry)
+
+        assert db.runs[run_id]["error_message"] == "did not return"
+        assert db.executions[0]["error_message"] == "did not return"
+        assert not [e for e in db.audits if e["action"] == "workflow.run_failed"]
+
+    async def test_a_sibling_that_failed_the_run_does_not_drop_this_result(self, monkeypatch):
+        """Counter-probe: the run failed at another node of the same round,
+        and this node's execution is still `running`. Its result is recorded,
+        as before CHY-326 — the check is of the execution, not of the run."""
+        fork, a, b = _node("fork", "fork_gateway"), _node("a"), _node("b")
+        db = FakeDb(nodes=[fork, a, b],
+                    connections=[_conn_row(fork, a), _conn_row(fork, b)])
+        db.install(monkeypatch)
+        run_id = _run(db)
+
+        async def work(ctx: NodeContext) -> NodeResult:
+            if ctx.node_ref == "a":
+                raise NodeExecutionFailed("a", "model refused")
+            return NodeResult(output={"b": True})
+
+        await service.advance_run(_NullPool(), run_id,
+                                  registry=ExecutorRegistry({"tool_call": work}))
+
+        b_row = next(e for e in db.executions if e["node_id"] == b["id"])
+        assert db.runs[run_id]["status"] == "failed"
+        assert (b_row["status"], b_row["output_data"]) == ("complete", {"b": True})
+
+
 def test_every_end_is_an_end_everywhere():
     """Three places decide that a run is over, and they must agree (CHY-200).
 
@@ -878,6 +1090,7 @@ class TestTechnicalAccountsDoNotDecide:
     the run exists or not, and nothing is recorded.
     """
 
+    @pytest.mark.req("REQ-GATE-002")
     async def test_it_is_refused_and_the_gate_stays_as_it_was(self, monkeypatch):
         db, run_id, gate = await _at_the_gate(monkeypatch)
         account = SimpleNamespace(id=uuid4(), role="architect", is_service_account=True)
@@ -938,6 +1151,7 @@ class TestFourEyes:
         claimed = [e for e in db.executions if e["node_id"] == gate["id"]]
         assert claimed[0]["status"] == "running"
 
+    @pytest.mark.req("REQ-GATE-002")
     async def test_the_same_person_cannot_approve_twice(self, monkeypatch):
         db, run_id, _ = await _at_the_gate(monkeypatch, "four_eyes")
         one = self._person()
@@ -957,11 +1171,16 @@ class TestFourEyes:
 
     async def test_a_rejection_ends_the_gate_at_once(self, monkeypatch):
         """One no is enough — four eyes add a second yes, not a second no."""
-        db, run_id, _ = await _at_the_gate(monkeypatch, "four_eyes")
+        db, run_id, gate = await _at_the_gate(monkeypatch, "four_eyes")
         self._as(monkeypatch, self._person(), self._person())
         await self._decide(run_id)
         result = await self._decide(run_id, "rejected")
         assert result.run.status == "rejected"
+        # The gate closes as decided, not failed (CHY-328), the approval before
+        # it notwithstanding.
+        [execution] = [e for e in db.executions if e["node_id"] == gate["id"]]
+        assert (execution["status"], execution["output_data"]["decision"]) == (
+            "complete", "rejected")
 
     @pytest.mark.parametrize("role", ["approver", None])
     async def test_one_approval_still_completes_any_other_gate(self, monkeypatch, role):
@@ -977,6 +1196,26 @@ def _caller():
     instantiate — the shared stub satisfies it structurally, which is the point
     of a Protocol and the reason the kernel declares one."""
     return stub_user(sub="reviewer-sub", username="reviewer")
+
+
+async def _signed(run_id, body: OversightDecision, *, caller=None):
+    """A decision in GxP mode as a client makes it (CHY-280): ask to sign, sign
+    in again, decide with the new token and the request.
+
+    The new sign-in is a second after the request, in whole seconds as
+    `auth_time` carries it. Returns the advance and the request.
+    """
+    caller = caller or replace(_caller(), full_name="Rita Reviewer")
+    request = await service.request_signature(
+        _NullPool(), caller, run_id,
+        SigningRequestCreate(decision=body.decision, content_sha256=body.content_sha256))
+    signed_in = replace(
+        caller, authenticated_at=request.requested_at.replace(microsecond=0) + timedelta(seconds=1),
+        authentication_methods=["pwd"], authentication_context="test-acr")
+    advance = await service.record_oversight(
+        _NullPool(), signed_in, run_id, body.model_copy(update={"signing_request": request.id}),
+        engine=_engine())
+    return advance, request
 
 
 # ── what a node actually receives (CHY-131) ───────────────────────────────────
@@ -1310,6 +1549,54 @@ class TestJoinsOfAStoredWorkflow:
         assert "figures" not in rec.seen["step#1"].input_data
 
 
+class TestAJoinThatCanNeverFire:
+    """R2-01 of the code review (CHY-325), driven through the service.
+
+    Two branches, of which only one is ever taken, meet at a `wait_all` join
+    that leads to the gate. Until CHY-325 the run ended as `complete` once the
+    taken branch had arrived: the join never fired, and the gate behind it was
+    never reached. The runner's own join tests passed throughout — they asked
+    whether the join was ready, not what the run made of a join that never is.
+    """
+
+    #: The start's output is `{"node": "start", ...}`; this guard never holds,
+    #: so the default branch is the one taken.
+    NEVER = {"field": "node", "op": "eq", "value": "never"}
+
+    def _split_then_join(self, monkeypatch, policy: str) -> tuple[FakeDb, UUID]:
+        start, left, right = _node("start"), _node("left"), _node("right")
+        join = _node("join", join_policy=policy)
+        review = _node("review", "human_review")
+        db = FakeDb(nodes=[start, left, right, join, review], connections=[
+            _conn_row(start, left, condition=self.NEVER),
+            _conn_row(start, right, label="default"),
+            _conn_row(left, join), _conn_row(right, join), _conn_row(join, review)])
+        db.install(monkeypatch)
+        return db, _run(db)
+
+    @pytest.mark.req("REQ-RUN-008")
+    async def test_the_run_fails_at_the_join_rather_than_completing(self, monkeypatch):
+        db, run_id = self._split_then_join(monkeypatch, "wait_all")
+
+        result = await service.advance_run(_NullPool(), run_id, registry=_registry())
+
+        assert result.run.status == "failed"
+        assert "join" not in result.executed
+        assert "right → join" in db.runs[run_id]["error_message"]
+        assert _failed_entries(db) == [{"node_ref": "join", "cause": "join_never_ready"}]
+        assert not any(a["action"] == "workflow.run_completed" for a in db.audits)
+
+    async def test_a_join_that_fires_on_any_branch_goes_on_to_the_gate(self, monkeypatch):
+        """Counter-probe: the same shape with `wait_any` is correct, and its run
+        reaches the gate — the failure is about the join, not the split."""
+        db, run_id = self._split_then_join(monkeypatch, "wait_any")
+
+        result = await service.advance_run(_NullPool(), run_id, registry=_registry())
+
+        assert result.run.status == "awaiting_oversight"
+        assert _failed_entries(db) == []
+
+
 # ── the mandatory core, end to end (CHY-133) ──────────────────────────────────
 
 class TestTheMandatoryCoreRuns:
@@ -1593,3 +1880,192 @@ class TestCompute:
 
         assert result.run.status == "failed"
         assert "banking.ratios@99 is not a registered step" in db.runs[run_id]["error_message"]
+
+
+# ── every failure after the claim is recorded (CHY-327) ──────────────────────
+
+def _answering_data(data: dict):
+    """An llm_call whose checked answer is `data` (as `_reading`, any shape)."""
+    async def read(_ctx: NodeContext) -> NodeResult:
+        return NodeResult(output={"data": data})
+    return read
+
+
+def _claimed_and_left_running(db: FakeDb) -> list[str]:
+    """The node refs whose execution is still `running` — what nothing ends."""
+    refs = {n["id"]: n["node_ref"] for n in db.nodes}
+    return [refs[e["node_id"]] for e in db.executions if e["status"] == "running"]
+
+
+def _failed_entries(db: FakeDb) -> list[dict]:
+    """Where and why, from each `workflow.run_failed` entry. Not `from_status`:
+    the fake hands out the run row itself, which the end has already changed."""
+    return [{k: a["payload"][k] for k in ("node_ref", "cause")}
+            for a in db.audits if a["action"] == "workflow.run_failed"]
+
+
+class TestEveryFailureAfterTheClaimIsRecorded:
+    """R2-04, R2-05, R2-07 of the code review (CHY-327): one cause, three triggers.
+
+    The execution is claimed in its own committed transaction. Until CHY-327
+    only an executor's exception was written down after that; an exception from
+    judging the edges, from recording the result, or the round limit left run
+    and execution at `running` with a 500 — and nothing advances such a run
+    again. Each test below shows one trigger ending in a recorded state.
+    """
+
+    @pytest.mark.req("REQ-RUN-002")
+    async def test_a_guard_written_as_a_string_takes_the_default(self, monkeypatch):
+        """R2-04, as the review wrote it: `in` against `"low,medium"` where a
+        list was meant, and a model that answers with a number."""
+        ask, low, other = _node("ask", "llm_call"), _node("low"), _node("other")
+        db = FakeDb(nodes=[ask, low, other], connections=[
+            _conn_row(ask, low, condition={"field": "data.score", "op": "in",
+                                           "value": "low,medium"}),
+            _conn_row(ask, other, label="default"),
+        ])
+        db.install(monkeypatch)
+        run_id = _run(db)
+
+        result = await service.advance_run(_NullPool(), run_id, registry=ExecutorRegistry(
+            {"llm_call": _answering_data({"score": 3}), "tool_call": _ok}))
+
+        assert result.run.status == "complete"
+        assert result.executed == ("ask", "other")
+
+    @pytest.mark.req("REQ-RUN-001")
+    async def test_a_guard_that_raises_ends_the_run_and_stays_loud(self, monkeypatch):
+        """Judging the edges lies inside the executor's `try`: whatever an
+        evaluator raises is recorded before it is raised again."""
+        ask, low = _node("ask", "llm_call"), _node("low")
+        db = FakeDb(nodes=[ask, low], connections=[
+            _conn_row(ask, low, condition={"field": "data.score", "op": "eq", "value": 1}),
+        ])
+        db.install(monkeypatch)
+        run_id = _run(db)
+
+        async def broken(_edge_id, _condition, _result):
+            raise RuntimeError("evaluator broke on 4711")
+
+        with pytest.raises(RuntimeError):
+            await service.advance_run(_NullPool(), run_id, registry=ExecutorRegistry(
+                {"llm_call": _answering_data({"score": 1})}, evaluate_condition=broken))
+
+        assert db.runs[run_id]["status"] == "failed"
+        assert _claimed_and_left_running(db) == []
+        message = db.runs[run_id]["error_message"]
+        assert "unexpected error (RuntimeError)" in message
+        assert "4711" not in message
+        assert _failed_entries(db) == [{"node_ref": "ask", "cause": "node_failed"}]
+
+    @pytest.mark.req("REQ-RUN-001")
+    async def test_a_result_the_store_refuses_ends_the_run_and_stays_loud(self, monkeypatch):
+        """R2-07, second half: `_record` caught only a mapping that would not
+        open. A database that refuses the output — PostgreSQL refusing
+        `Infinity` in JSONB was the case found — left the run `running`."""
+        a = _node("a")
+        db = FakeDb(nodes=[a], connections=[])
+        db.install(monkeypatch)
+        run_id = _run(db)
+
+        async def refuses(_conn, _execution_id, *, output, model_used):
+            raise ValueError("invalid input syntax for type json: Infinity")
+
+        monkeypatch.setattr(service.store, "complete_execution", refuses)
+
+        with pytest.raises(ValueError):
+            await service.advance_run(_NullPool(), run_id, registry=_registry())
+
+        assert db.runs[run_id]["status"] == "failed"
+        assert [e["status"] for e in db.executions] == ["failed"]
+        message = db.runs[run_id]["error_message"]
+        assert "unexpected error (ValueError)" in message
+        assert "Infinity" not in message
+
+    @pytest.mark.req("REQ-RUN-003")
+    async def test_a_step_that_overflows_fails_naming_the_field(self, monkeypatch):
+        """R2-07: every input finite, the difference is not. ADR-048 point 4 —
+        a named reason, not a result; and not a 500 either."""
+        read = _node("extract", "llm_call")
+        calc = _compute_node("ratios", "banking.ratios", 1, {"kpis": "extract.data"})
+        db = FakeDb(nodes=[read, calc], connections=[_conn_row(read, calc)])
+        db.install(monkeypatch)
+        run_id = _run(db)
+        figures = {**_FIGURES, "bilanzsumme_current": 1e308, "eigenkapital_current": -1e308}
+
+        result = await service.advance_run(_NullPool(), run_id, registry=ExecutorRegistry(
+            {"llm_call": _reading(figures)}))
+
+        assert result.run.status == "failed"
+        message = db.runs[run_id]["error_message"]
+        assert "Node ratios failed" in message
+        assert "data.verschuldungsgrad is not a finite number" in message
+        assert "inf" not in message.replace("finite", "")
+        ratios = next(e for e in db.executions if e["node_id"] == calc["id"])
+        assert ratios["status"] == "failed" and ratios["output_data"] is None
+
+    @pytest.mark.req("REQ-RUN-003")
+    async def test_an_answer_with_nan_fails_the_node(self, monkeypatch):
+        """Not only a step: Python's json reads `NaN` from a model's answer,
+        and an injected executor is held to the same rule as a built-in one."""
+        ask = _node("ask", "llm_call")
+        db = FakeDb(nodes=[ask], connections=[])
+        db.install(monkeypatch)
+        run_id = _run(db)
+
+        result = await service.advance_run(_NullPool(), run_id, registry=ExecutorRegistry(
+            {"llm_call": _answering_data({"rows": [1.0, float("nan")]})}))
+
+        assert result.run.status == "failed"
+        assert "data.rows.1 is not a finite number" in db.runs[run_id]["error_message"]
+
+
+class TestTheRoundLimitFollowsTheDefinition:
+    """R2-05 (CHY-327): `loop_limit` is the one bound of a loop (ADR-026).
+
+    A fixed limit of 200 rounds was a second one nobody had written down: a
+    loop of three nodes with `loop_limit: 70` takes 71 laps of three rounds and
+    ended as a 500 with the run at `running`.
+    """
+
+    WANTS_MORE = TestALoopThatRunsOut.WANTS_MORE
+
+    @pytest.mark.req("REQ-RUN-004")
+    async def test_a_long_loop_within_its_limit_runs_its_course(self, monkeypatch):
+        start, draft, refine, check = _node("start"), _node("draft"), _node("refine"), _node("check")
+        review = _node("review", "human_review")
+        db = FakeDb(nodes=[start, draft, refine, check, review], connections=[
+            _conn_row(start, draft), _conn_row(draft, refine), _conn_row(refine, check),
+            _conn_row(check, draft, loop_limit=70, condition=self.WANTS_MORE),
+            _conn_row(check, review, label="default"),
+        ])
+        db.install(monkeypatch)
+        run_id = _run(db)
+
+        result = await service.advance_run(_NullPool(), run_id, registry=_registry())
+
+        assert result.run.status == "awaiting_oversight"
+        assert result.executed.count("check") == 71
+        assert result.rounds > 200
+
+    @pytest.mark.req("REQ-RUN-004")
+    async def test_a_run_that_does_not_settle_fails_and_stays_loud(self, monkeypatch):
+        """A cycle without a limit stands in for a bug in the state machine:
+        the validator refuses it at activation, so only a bug gets a run here.
+        The run ends `failed` before the error is raised, not `running`."""
+        start, a, b = _node("start"), _node("a"), _node("b")
+        db = FakeDb(nodes=[start, a, b], connections=[
+            _conn_row(start, a), _conn_row(a, b), _conn_row(b, a)])
+        db.install(monkeypatch)
+        run_id = _run(db)
+
+        with pytest.raises(RunDidNotSettle) as raised:
+            await service.advance_run(_NullPool(), run_id, registry=_registry())
+
+        # Three nodes, no loop_limit: twice three rounds of work are more than
+        # a correct graph of this size can need (runner.round_limit).
+        assert raised.value.rounds == 6
+        assert db.runs[run_id]["status"] == "failed"
+        assert "after 6 rounds" in db.runs[run_id]["error_message"]
+        assert _claimed_and_left_running(db) == []
+        assert _failed_entries(db) == [{"node_ref": None, "cause": "did_not_settle"}]

@@ -19,21 +19,19 @@ integration test.
 """
 from __future__ import annotations
 
-from functools import partial
 from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
 
-from contexts.orchestration import service as orchestration
 from kernel import retention
 from kernel.errors import RetentionOverrideNotFound, ScopeNotFound
 from kernel.schema import RetentionPolicySet, scope_label
+from tests.integration import _gxp
 from tests.integration._callers import caller
 
 # Every change of a period checks the high-risk scopes since CHY-266.
-_set = partial(retention.set_policy, high_risk_scopes=orchestration.high_risk_scopes)
-_remove = partial(retention.remove_override, high_risk_scopes=orchestration.high_risk_scopes)
+_set, _remove = _gxp.set_policy, _gxp.remove_override
 
 pytestmark = pytest.mark.integration
 

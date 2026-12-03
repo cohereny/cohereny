@@ -51,7 +51,12 @@ from api.config import settings
 from api.deps import CurrentUser, require_auth
 from api.v1 import _direct_calls
 from api.v1._responses import COMPLETE_CONFLICT, FORBIDDEN, GATEWAY, NOT_FOUND, UNPROCESSABLE
-from kernel.audit import ACTION_ROUTING_FELL_BACK, target_ref, write_audit
+from kernel.audit import (
+    ACTION_DIRECT_CALL_ANSWERED,
+    ACTION_ROUTING_FELL_BACK,
+    target_ref,
+    write_audit,
+)
 from kernel.identity import resolve_actor
 from kernel.redaction import identifiers_from, merged
 from contexts.orchestration import service as orchestration
@@ -295,6 +300,28 @@ async def complete(
             prompt=result.sent_prompt, answer=result.redacted_answer,
         ),
         risk.sample_rate,
+    )
+
+    # Every answered call, not only the fallback (CHY-285, CHY-201): which
+    # model answered with which block versions as context, for whom, in which
+    # scope. The fallback entry above says the intention was not met; this one
+    # says what happened in every case. Never prompt or answer, counts of
+    # replaced identifiers only. On the pool like the fallback entry: there is
+    # no transaction here to share, and the call has already been answered.
+    await write_audit(
+        pool,
+        action=ACTION_DIRECT_CALL_ANSWERED,
+        actor_id=performer.id,
+        target=target_ref("scope", body.scope_id),
+        payload={
+            "task_type": body.task_type,
+            "chosen": candidates[0],
+            "answered": result.model_used,
+            "fell_back": result.model_used != candidates[0],
+            "block_versions": block_versions,
+            "redactions": dict(result.redactions),
+            "sample_id": str(sample_id) if sample_id is not None else None,
+        },
     )
 
     return CompleteResponse(

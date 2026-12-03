@@ -1,0 +1,160 @@
+# Requirements of running a workflow (CHY-327). See gate.yaml for the rules of
+# this file format; scripts/requirements.py reads it.
+function:
+  en: Running a workflow
+  de: Ausführung eines Workflows
+requirements:
+  - id: REQ-RUN-001
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        Every failure after a node was claimed — of the node, of judging its edges,
+        or of recording its result — ends the node's execution and the run as
+        `failed`, with a reason and an audit entry, before the error is raised. No
+        run is left at `running` by an error.
+      de: >-
+        Jeder Fehler, nachdem ein Knoten beansprucht wurde — des Knotens, der
+        Auswertung seiner Kanten oder der Aufzeichnung seines Ergebnisses —, beendet
+        die Ausführung des Knotens und den Lauf als `failed`, mit Grund und
+        Audit-Eintrag, bevor der Fehler weitergegeben wird. Kein Fehler lässt einen
+        Lauf auf `running` stehen.
+    regulation: "21 CFR 11.10(a); EU GMP Annex 11 (2011) §5"
+    design: [ADR-028, module contexts/orchestration/service.py]
+    tickets: [CHY-145, CHY-327]
+
+  - id: REQ-RUN-002
+    status: active
+    criticality: supporting
+    verification: test
+    text:
+      en: >-
+        A guard on an edge answers yes or no for any two JSON values; a comparison
+        of values that cannot be compared does not hold, and it does not raise.
+      de: >-
+        Eine Bedingung an einer Kante antwortet für zwei beliebige JSON-Werte mit ja
+        oder nein; ein Vergleich von Werten, die sich nicht vergleichen lassen, gilt
+        nicht und wirft keinen Fehler.
+    regulation: "EU GMP Annex 11 (2011) §5"
+    design: [ADR-026, module contexts/orchestration/conditions.py]
+    tickets: [CHY-130, CHY-327]
+
+  - id: REQ-RUN-003
+    status: active
+    criticality: supporting
+    verification: test
+    text:
+      en: >-
+        An output of a node that holds a number which is not finite (infinity, NaN)
+        fails the node with a reason that names where in the output, never the
+        value; nothing that is not finite is written.
+      de: >-
+        Eine Ausgabe eines Knotens mit einer nicht endlichen Zahl (unendlich, NaN)
+        lässt den Knoten mit einem Grund scheitern, der die Stelle in der Ausgabe
+        nennt, nie den Wert; nichts Nicht-Endliches wird geschrieben.
+    regulation: "EU GMP Annex 11 (2011) §5"
+    design: [ADR-048, module contexts/orchestration/execution.py,
+             module contexts/orchestration/store.py]
+    tickets: [CHY-327]
+
+  - id: REQ-RUN-004
+    status: active
+    criticality: supporting
+    verification: test
+    text:
+      en: >-
+        `loop_limit` is the only bound of a loop: how many rounds one advance of a
+        run may take follows from the workflow's nodes and loop limits. A run that
+        still has work after them ends as `failed` before the error is raised.
+      de: >-
+        `loop_limit` ist die einzige Grenze einer Schleife: Wie viele Runden ein
+        Vorantreiben eines Laufs nehmen darf, folgt aus den Knoten und
+        Schleifengrenzen des Workflows. Ein Lauf, der danach noch Arbeit hat, endet
+        als `failed`, bevor der Fehler weitergegeben wird.
+    regulation: "21 CFR 11.10(a), 11.10(f)"
+    design: [ADR-026, module contexts/orchestration/runner.py,
+             module contexts/orchestration/service.py]
+    tickets: [CHY-327]
+
+  - id: REQ-RUN-005
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        A run at `running` that shows no sign of life — no node started or ended —
+        for longer than a limit ends as `failed`, its executions in flight with it,
+        audited without a person; past the content period of its scope, counted from
+        the last sign of life, its content is cleared in the same step. A run at a
+        gate or waiting for documents is not ended this way.
+      de: >-
+        Ein Lauf auf `running`, der länger als eine Grenze kein Lebenszeichen zeigt —
+        kein Knoten begonnen oder beendet —, endet als `failed`, mit ihm seine
+        Ausführungen im Flug, auditiert ohne Person; ist die Inhaltsfrist seines
+        Bereichs, gezählt ab dem letzten Lebenszeichen, abgelaufen, wird sein Inhalt
+        im selben Schritt geleert. Ein Lauf am Gate oder im Warten auf Dokumente
+        endet nicht auf diesem Weg.
+    regulation: "GDPR Art. 5(1)(e), 25(2)"
+    design: [ADR-028, ADR-046, module contexts/orchestration/service.py,
+             module contexts/orchestration/store.py, module cli/runs.py]
+    tickets: [CHY-326]
+
+  - id: REQ-RUN-006
+    status: active
+    criticality: supporting
+    verification: test
+    text:
+      en: >-
+        A node's result or failure that arrives after its execution was ended by
+        someone else — a person who stopped the run, or the end of a run without a
+        sign of life — is not written: the recorded end stands, once.
+      de: >-
+        Ein Ergebnis oder Fehlschlag eines Knotens, der eintrifft, nachdem seine
+        Ausführung von anderer Seite beendet wurde — von einer Person, die den Lauf
+        angehalten hat, oder mit dem Ende eines Laufs ohne Lebenszeichen —, wird
+        nicht geschrieben: das aufgezeichnete Ende bleibt, einmal.
+    regulation: "21 CFR 11.10(e); EU GMP Annex 11 (2011) §5"
+    design: [ADR-028, module contexts/orchestration/service.py]
+    tickets: [CHY-200, CHY-326]
+
+  - id: REQ-RUN-007
+    status: active
+    criticality: supporting
+    verification: test
+    text:
+      en: >-
+        A pilot run that no thread of the process holds — `pending`, `running`, or
+        at a gate the process no longer holds — ends as `failed` with one request to
+        cancel or delete it, without an oversight decision on record.
+      de: >-
+        Ein Pilotlauf, den kein Thread des Prozesses hält — `pending`, `running`
+        oder an einem Gate, das der Prozess nicht mehr hält —, endet mit einer
+        Anfrage zum Abbrechen oder Löschen als `failed`, ohne aufgezeichnete
+        Aufsichtsentscheidung.
+    regulation: "GDPR Art. 5(1)(e)"
+    design: [module contexts/pilots/run.py, module contexts/pilots/service.py,
+             module contexts/pilots/store.py]
+    tickets: [CHY-326]
+
+  - id: REQ-RUN-008
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        A run where nothing can run and nothing is running, but tokens are left at a
+        join, ends as `failed` with a reason that names the join and its edges, never
+        as `complete`. Validation warns about a `wait_all` join with a branch that
+        may not be taken, without refusing it, and the release records the warning.
+      de: >-
+        Ein Lauf, in dem nichts laufen kann und nichts läuft, aber Tokens an einem
+        Join liegen, endet als `failed` mit einem Grund, der den Join und seine
+        Kanten nennt, nie als `complete`. Die Prüfung warnt vor einem
+        `wait_all`-Join mit einem Zweig, der nicht genommen werden muss, ohne ihn
+        abzuweisen, und die Freigabe zeichnet die Warnung auf.
+    regulation: "EU AI Act Art. 14(1); 21 CFR 11.10(a)"
+    design: [ADR-028, ADR-050, module contexts/orchestration/runner.py,
+             module contexts/orchestration/graph.py,
+             module contexts/orchestration/service.py]
+    tickets: [CHY-325]

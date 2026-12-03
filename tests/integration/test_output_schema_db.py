@@ -69,9 +69,10 @@ def gateway(monkeypatch):
 
 async def _workflow(pool, scope: UUID, schema: dict | None) -> UUID:
     """classify → review: one model call with or without a schema, then a gate."""
+    # Built as a draft and released afterwards: since 052 the database refuses
+    # a node on a released workflow, also from a fixture.
     workflow = await pool.fetchval(
-        "INSERT INTO workflow_definitions (scope_id, name, status) VALUES ($1, 'it', 'active') "
-        "RETURNING id", scope)
+        "INSERT INTO workflow_definitions (scope_id, name) VALUES ($1, 'it') RETURNING id", scope)
     classify = await pool.fetchval(
         "INSERT INTO workflow_nodes (workflow_id, node_ref, node_type, task_type, "
         "input_mapping, output_schema) "
@@ -85,6 +86,7 @@ async def _workflow(pool, scope: UUID, schema: dict | None) -> UUID:
     await pool.execute(
         "INSERT INTO workflow_connections (workflow_id, source_node_id, target_node_id) "
         "VALUES ($1, $2, $3)", workflow, classify, review)
+    await pool.execute("UPDATE workflow_definitions SET status = 'active' WHERE id = $1", workflow)
     return workflow
 
 

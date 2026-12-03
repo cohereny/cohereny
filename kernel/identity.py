@@ -42,8 +42,17 @@ Anonymized actors and re-provisioning:
   first and anonymizes afterwards (DATA-PROTECTION.md §6, item 6; CHY-270).
   Every new row is audited as actor.provisioned. See kernel/schema.py.
 
+When an account was last seen (CHY-288, migration 056):
+  Every request notes `actors.last_seen_at`, at most once per
+  LAST_SEEN_RESOLUTION, for the periodic review of access — an account that
+  only reads writes no audit entry, so `last_action_at` alone would call it
+  unused. One conditional UPDATE, no read before it and no audit entry: a usage
+  datum, not an act. It is the last request to Cohereny, not the last sign-in
+  at the identity provider. An erasure clears it.
+
 Called by:
   - api/v1/{admin,audit,blocks,complete,pilots,scopes}.py
+  - kernel/account_report.py (accounts, CHY-288)
 
 Dependencies:
   - asyncpg
@@ -54,7 +63,8 @@ Dependencies:
 """
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
@@ -89,9 +99,24 @@ from kernel.roles import (
 )
 
 
+#: How fresh `actors.last_seen_at` is kept (CHY-288). The review it serves asks
+#: about weeks ("not used for 90 days") and, after someone leaves, whether the
+#: account was still used — an hour answers both. It bounds the writes to one
+#: per account and hour however busy a technical account is; within the hour
+#: the UPDATE matches no row and writes nothing. Finer would only record more
+#: closely when a person works, which the review does not need.
+LAST_SEEN_RESOLUTION = timedelta(hours=1)
+
+
 @runtime_checkable
 class Caller(Protocol):
-    """The three facts the kernel needs about whoever is asking."""
+    """The three facts the kernel needs about whoever is asking.
+
+    A fourth is optional and read through `full_name_of`: the full name, which
+    only a signature in GxP mode needs (CHY-281). Optional because a command
+    line or a job has none and asks nothing that needs it. The same holds for
+    the last sign-in, read through `sign_in_of` (CHY-280).
+    """
 
     #: Immutable identity from the identity provider. Maps to actors.idp_sub.
     sub: str
@@ -107,6 +132,60 @@ class Caller(Protocol):
     #: Collapsing both to [] made an offboarded admin indistinguishable from a
     #: fresh account (CHY-33).
     groups: list[str] | None
+
+
+def full_name_of(caller: Caller) -> str | None:
+    """The caller's full name from the identity provider, or None.
+
+    The `name` claim, carried by `api.deps.CurrentUser.full_name`; a caller
+    that has no such attribute has no name. Not stored on the actor: it is
+    read only where a signature in GxP mode shows it in plain text and copied
+    into that signature (CHY-281, E6) — everywhere else the actor stays a
+    pseudonym (ADR-016). Blank counts as none.
+    """
+    name = getattr(caller, "full_name", None)
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
+@dataclass(frozen=True)
+class SignIn:
+    """When and how the caller last signed in at the identity provider (CHY-280).
+
+    From the access token: `auth_time`, `amr` and `acr` (OpenID Connect Core
+    §2). A token renewed without a new sign-in keeps the old `auth_time` —
+    measured at Authentik on 17.11.2026 — so it says when the person last
+    proved who they are, not when the token was made.
+    """
+
+    #: auth_time, with its zone. Whole seconds, as the claim carries them.
+    at: datetime
+    #: amr: the methods the identity provider names, e.g. ("pwd",). None when
+    #: the token has no such claim. Recorded, not judged: which methods make
+    #: two factors is the identity provider's set-up, the customer's (CHY-277).
+    methods: tuple[str, ...] | None
+    #: acr: the authentication context class, as the identity provider names it.
+    context: str | None
+
+
+def sign_in_of(caller: Caller) -> SignIn | None:
+    """The caller's last sign-in, or None when the token does not say.
+
+    Read like `full_name_of`: optional attributes of `api.deps.CurrentUser`,
+    which a command line or a job does not have — and none of them signs. Only
+    a signature in GxP mode asks (CHY-280). A time without a zone is no time
+    to compare with the database's, and counts as none.
+    """
+    at = getattr(caller, "authenticated_at", None)
+    if not isinstance(at, datetime) or at.tzinfo is None:
+        return None
+    methods = getattr(caller, "authentication_methods", None)
+    context = getattr(caller, "authentication_context", None)
+    return SignIn(
+        at=at,
+        methods=(tuple(methods) if isinstance(methods, (list, tuple))
+                 and all(isinstance(m, str) for m in methods) else None),
+        context=context if isinstance(context, str) and context else None,
+    )
 
 
 def role_from_groups(groups: list[str] | None) -> str | None:
@@ -149,6 +228,9 @@ async def resolve_actor(pool: asyncpg.Pool, caller: Caller) -> ResolvedActor:
       known caller, groups moved        role and service flag refreshed, audited
       first sight                       row provisioned, audited
 
+and on every path the request is noted in `last_seen_at` (`_note_seen`), one
+UPDATE that writes at most once per LAST_SEEN_RESOLUTION.
+
     The read stays a plain pooled SELECT so the common case costs one query.
     Both write paths take a connection and a transaction, because they write an
     audit entry and that entry must not survive a failed write — `write_audit`
@@ -161,7 +243,39 @@ async def resolve_actor(pool: asyncpg.Pool, caller: Caller) -> ResolvedActor:
     """
     resolved = await _resolve(pool, caller)
     current_call.note_actor(resolved.id)
+    await _note_seen(pool, resolved.id)
     return resolved
+
+
+async def _note_seen(pool: asyncpg.Pool, actor_id: UUID) -> None:
+    """Note that this account made a request, at most once per LAST_SEEN_RESOLUTION.
+
+    One statement, no read before it: the condition is in the WHERE, so within
+    the hour the UPDATE finds no row and writes nothing — no new row version,
+    no WAL. On the pool, outside any transaction of the request: a lock on the
+    actor row must not last as long as the request does.
+
+    No audit entry. A request is not an act on the record, and an entry per
+    hour and person would make the log a record of when people work. Neither
+    `actors` nor this column is part of the hash chain (migration 055) or of a
+    run's seal, so neither sees the write.
+
+    An erased account is never noted (`is_anonymized = FALSE`): a request that
+    resolved just before the erasure committed must not put the datum back.
+    The CHECK of migration 056 holds the same line in the database.
+
+    If the write fails, the request fails with it — deliberately not caught.
+    The failure that matters is a lasting one (a missing column grant after a
+    deployment, a read-only database), and swallowed it would leave every
+    account looking unused in the review, the wrong answer to the question the
+    column exists for. A request whose own write would fail fails anyway.
+    """
+    await pool.execute(
+        "UPDATE actors SET last_seen_at = now() "
+        "WHERE id = $1 AND is_anonymized = FALSE "
+        "AND (last_seen_at IS NULL OR last_seen_at < now() - $2::interval)",
+        actor_id, LAST_SEEN_RESOLUTION,
+    )
 
 
 async def _resolve(pool: asyncpg.Pool, caller: Caller) -> ResolvedActor:
@@ -345,9 +459,12 @@ async def anonymize_actor(pool, caller: Caller, actor_ref: UUID) -> AnonymizeRes
                 raise LastAdminProtected
 
         now = datetime.now(UTC)
+        # last_seen_at goes too (CHY-288): it served the review of an account
+        # that can still be used, and an erased one cannot. Migration 056
+        # refuses an erased row that keeps it.
         await conn.execute(
             "UPDATE actors SET idp_sub = NULL, display_name = $1, "
-            "is_anonymized = TRUE, anonymized_at = $2 WHERE id = $3",
+            "is_anonymized = TRUE, anonymized_at = $2, last_seen_at = NULL WHERE id = $3",
             ANONYMIZED_DISPLAY_NAME, now, actor_ref,
         )
 
@@ -396,6 +513,12 @@ async def set_role(dsn: str, idp_sub: str, role: str) -> tuple[UUID, bool]:
         # written through the triggers like everyone after them.
         await least_privilege.check(conn)
         async with conn.transaction():
+            # The old value, locked, before the upsert overwrites it: the entry
+            # has to say from what the role changed (CHY-285, EU-105), and after
+            # the UPDATE nothing else can. None for a subject that is new.
+            previous = await conn.fetchval(
+                "SELECT role FROM actors WHERE idp_sub = $1 FOR UPDATE", idp_sub,
+            )
             row = await conn.fetchrow(
                 "INSERT INTO actors (idp_sub, display_name, role) VALUES ($1, $1, $2) "
                 "ON CONFLICT (idp_sub) DO UPDATE SET role = EXCLUDED.role "
@@ -413,8 +536,49 @@ async def set_role(dsn: str, idp_sub: str, role: str) -> tuple[UUID, bool]:
                 action=ACTION_ACTOR_ROLE_CHANGED,
                 actor_id=row["id"],
                 target=target_ref("actor", row["id"]),
-                payload={"to": role, "source": "cli"},
+                payload={"from": previous, "to": role, "source": "cli"},
             )
         return row["id"], row["created"]
     finally:
         await conn.close()
+
+
+async def display_names(conn_or_pool, actor_ids) -> dict[UUID, str]:
+    """The display name of each actor, by id (CHY-286).
+
+    For readers that show people by name rather than by UUID: the audit search
+    and the run list. One query for a page, never one per row. An anonymized
+    actor answers with the placeholder its row holds since the erasure — the
+    name that was there is gone, and nothing here could bring it back. Ids that
+    name no actor are simply absent from the result.
+
+    The display name is the IdP's `preferred_username` from the first sign-in
+    (see `_provision`), not a full name: that comes with CHY-281.
+    """
+    wanted = sorted({actor_id for actor_id in actor_ids if actor_id is not None}, key=str)
+    if not wanted:
+        return {}
+    rows = await conn_or_pool.fetch(
+        "SELECT id, display_name FROM actors WHERE id = ANY($1::uuid[])", wanted)
+    return {row["id"]: row["display_name"] for row in rows}
+
+
+async def accounts(conn) -> list:
+    """Every account, erased ones included, for the account review (CHY-288).
+
+    Rows, not models: kernel/account_report.py puts them together with the
+    memberships and the changes, and the shape it publishes is its own. Names
+    as stored — an erased account holds the placeholder since its erasure, and
+    the report leaves its name out entirely.
+
+    No `idp_sub`, as ActorOut leaves it out: it is the identity provider's key
+    for a person, and a report that is handed on must not carry it further.
+
+    People first, erased accounts after, then by name: the order a reviewer
+    works through the list in.
+    """
+    return await conn.fetch(
+        "SELECT id, display_name, role, is_service_account, is_anonymized, created_at, "
+        "anonymized_at, last_seen_at FROM actors "
+        "ORDER BY is_anonymized, lower(display_name), id"
+    )

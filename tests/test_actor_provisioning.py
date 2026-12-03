@@ -9,6 +9,7 @@ are weighted towards the two things that decide whether that stays fixed: which
 role a caller ends up with, and whether a write happens when nothing changed.
 """
 import json
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -17,7 +18,7 @@ from kernel.audit import ACTION_ACTOR_PROVISIONED, ACTION_ACTOR_ROLE_CHANGED
 from kernel.roles import DEFAULT_ROLE
 from kernel.errors import AccessDenied, ActorStateInconsistent
 from kernel.access import ResolvedActor, require
-from kernel.identity import resolve_actor, role_from_groups
+from kernel.identity import LAST_SEEN_RESOLUTION, resolve_actor, role_from_groups
 from tests.conftest import actor_row, client_for, make_pool, stub_user
 
 _ACTOR_ID = uuid4()
@@ -180,6 +181,67 @@ class TestRoleRefresh:
         audits = [c for c in pool.conn.fetchval.call_args_list if "audit_log" in c.args[0]]
         assert audits and audits[0].args[2] == ACTION_ACTOR_ROLE_CHANGED
         assert json.loads(audits[0].args[4]) == {"from": "consumer", "to": "reviewer", "source": "oidc_groups"}
+
+
+# ── When an account was last seen (CHY-288) ───────────────────────────────────
+
+def _seen_calls(pool) -> list:
+    return [c for c in pool.execute.call_args_list if "last_seen_at" in c.args[0]]
+
+
+class TestLastSeen:
+    """One conditional UPDATE per request, throttled in its own WHERE."""
+
+    @pytest.mark.req("REQ-ACCOUNT-001")
+    @pytest.mark.parametrize("path", ["known", "refreshed", "provisioned"])
+    async def test_every_path_notes_the_request_once(self, path):
+        if path == "known":
+            pool = make_pool(actor=actor_row(_ACTOR_ID, "admin"))
+            caller = stub_user(groups=["chy-admins"])
+        elif path == "refreshed":
+            pool = make_pool(actor=actor_row(_ACTOR_ID, "consumer"),
+                             conn_fetchrow={"role": "consumer", "is_service_account": False})
+            caller = stub_user(groups=["chy-admins"])
+        else:
+            pool = make_pool(actor=None, conn_fetchrow={"id": _ACTOR_ID, "role": "consumer",
+                                                         "is_service_account": False})
+            caller = stub_user()
+        await resolve_actor(pool, caller)
+        (call,) = _seen_calls(pool)
+        assert call.args[1:] == (_ACTOR_ID, LAST_SEEN_RESOLUTION)
+
+    @pytest.mark.req("REQ-ACCOUNT-001")
+    async def test_the_throttle_is_in_the_statement_not_in_a_read_before_it(self):
+        """Within the resolution the UPDATE matches no row and writes nothing;
+        no SELECT asks first, so the common path stays one read and one statement."""
+        pool = make_pool(actor=actor_row(_ACTOR_ID, "admin"))
+        await resolve_actor(pool, stub_user(groups=["chy-admins"]))
+        (call,) = _seen_calls(pool)
+        sql = " ".join(call.args[0].split())
+        assert sql.startswith("UPDATE actors SET last_seen_at = now() WHERE id = $1")
+        assert "(last_seen_at IS NULL OR last_seen_at < now() - $2::interval)" in sql
+        assert pool.fetchrow.await_count == 1  # the lookup, and nothing that reads the time
+        pool.acquire.assert_not_called()       # no transaction, no audit entry
+
+    def test_the_resolution_is_an_hour(self):
+        """The review asks about weeks; an hour also answers "used after leaving?"."""
+        assert LAST_SEEN_RESOLUTION == timedelta(hours=1)
+
+    @pytest.mark.req("REQ-ACCOUNT-001")
+    async def test_it_sets_nothing_but_the_time_and_never_on_an_erased_row(self):
+        pool = make_pool(actor=actor_row(_ACTOR_ID, "admin"))
+        await resolve_actor(pool, stub_user(groups=["chy-admins"]))
+        sql = _seen_calls(pool)[0].args[0]
+        assert sql.split(" WHERE ")[0] == "UPDATE actors SET last_seen_at = now()"
+        assert "is_anonymized = FALSE" in sql
+
+    @pytest.mark.req("REQ-ACCOUNT-001")
+    async def test_a_failed_write_fails_the_request(self):
+        """Not swallowed: a lasting failure would leave every account looking unused."""
+        pool = make_pool(actor=actor_row(_ACTOR_ID, "admin"))
+        pool.execute.side_effect = RuntimeError("permission denied for table actors")
+        with pytest.raises(RuntimeError, match="permission denied"):
+            await resolve_actor(pool, stub_user(groups=["chy-admins"]))
 
 
 # ── The gate still gates ──────────────────────────────────────────────────────

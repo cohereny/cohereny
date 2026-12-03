@@ -28,9 +28,11 @@ def _run_row(status: str = "awaiting_oversight") -> dict:
             "parent_run_id": None, "parent_node_id": None}
 
 
-def _execution(node_ref, node_type, status, output, model=None, error=None) -> dict:
-    return {"node_ref": node_ref, "node_type": node_type, "name": None, "iteration": 1,
-            "status": status, "output_data": output, "model_used": model,
+def _execution(node_ref, node_type, status, output, model=None, error=None,
+               input_data=None) -> dict:
+    return {"id": uuid4(), "node_ref": node_ref, "node_type": node_type, "name": None,
+            "iteration": 1, "status": status, "input_data": input_data,
+            "output_data": output, "model_used": model,
             "error_message": error, "started_at": datetime.now(UTC), "completed_at": None}
 
 
@@ -49,13 +51,17 @@ def _get(pool):
         return client.get(f"/v1/workflows/runs/{_RUN}/nodes")
 
 
-def _rows(executions, *, nodes=(), edges=(), counters=()):
-    """Answer each query of the route: the passes, the graph, the loop counters.
+def _rows(executions, *, nodes=(), edges=(), counters=(), votes=()):
+    """Answer each query of the route: the passes, the graph, the loop counters,
+    the votes at its gates.
 
     Since CHY-150 the route also reads the graph and `loop_counters`, to name a
     loop that ran out; one list for every query would hand executions to both.
+    The votes first (CHY-281): their query joins `node_executions` too.
     """
     def fetch(sql, *_args):
+        if "FROM review_votes" in sql:
+            return list(votes)
         if "node_executions" in sql:
             return list(executions)
         if "loop_counters" in sql:

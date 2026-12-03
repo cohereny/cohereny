@@ -82,6 +82,7 @@ class TestTheCall:
         row = actor_row(role="contributor")
         pool = MagicMock()
         pool.fetchrow = AsyncMock(return_value=row)
+        pool.execute = AsyncMock(return_value="UPDATE 1")  # last_seen_at (CHY-288)
         call = current_call.begin("abc123")
 
         await resolve_actor(pool, CurrentUser(sub="someone@example.com", username="someone"))

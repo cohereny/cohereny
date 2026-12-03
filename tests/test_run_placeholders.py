@@ -270,7 +270,11 @@ class TestTheReasonAtTheGate:
         stored = "Nicht die Akte von {{PERSON_1}}, Rückruf: {{PHONE_1}}"
         assert db.votes[0]["reason"] == stored
         assert db.runs[run_id]["error_message"] == stored
-        assert next(e for e in db.executions if e["status"] == "failed")["error_message"] == stored
+        # The gate keeps it as the output of its decision, not as an error
+        # (CHY-328): a rejection completes the gate.
+        gate = next(e for e in db.executions if e["output_data"]
+                    and e["output_data"].get("decision") == "rejected")
+        assert gate["output_data"]["reason"] == stored
         assert _opened(db, run_id) == {"PERSON_1": _ERIKA, "PHONE_1": "0171 5512345"}
 
     async def test_a_run_started_before_chy_234_keeps_it_as_written(self, monkeypatch):

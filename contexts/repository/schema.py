@@ -183,7 +183,16 @@ class BlockPatch(BaseModel):
     # Only used when the patch supersedes a published block (CHY-30): it lands
     # in the audit entry that cc_supersede_block writes. Editing a draft in
     # place is not a change to the record, so it has nothing to explain.
-    change_reason: str | None = None
+    change_reason: str | None = Field(
+        default=None,
+        description="Why a published block is changed. Used only when the patch "
+                    "supersedes a published version, and then written into the audit "
+                    "entry `block.superseded`, which is kept for good: no personal data. "
+                    "Refused with 422 where it contains what looks like an e-mail "
+                    "address, an IBAN, a phone number, a tax id, a health insurance "
+                    "number or a labelled date of birth; names are not detected, so "
+                    "leave them out yourself. Required in a scope in GxP mode (CHY-283).",
+    )
     # Governance may only be changed while the block is a draft (CHY-62). In a
     # strict scope a patch that supersedes a published block carries the claim
     # over unchanged and refuses these three, so changing a claim is two
@@ -275,7 +284,14 @@ class BlockRejection(BlockTransition):
     turns a review into an obstacle.
     """
 
-    reason: str = Field(min_length=3, description="Why the block was rejected.")
+    reason: str = Field(
+        min_length=3,
+        description="Why the block was rejected. Written into the audit entry "
+                    "`block.rejected`, which is kept for good: no personal data. Refused "
+                    "with 422 where it contains what looks like an e-mail address, an "
+                    "IBAN, a phone number, a tax id, a health insurance number or a "
+                    "labelled date of birth (CHY-283).",
+    )
 
 
 class BlockQuery(BaseModel):

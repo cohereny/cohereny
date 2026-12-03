@@ -79,21 +79,13 @@ _MISSING = MISSING
 
 
 def _ordered(op: str, actual: Any, expected: Any) -> bool:
-    """The four orderings, wrapped.
-
-    Comparing a string to a number raises in Python, and a workflow author's
-    typo must not surface as a TypeError from inside the runner. It is a
-    comparison that does not hold.
-    """
-    try:
-        return {
-            "lt": lambda: actual < expected,
-            "lte": lambda: actual <= expected,
-            "gt": lambda: actual > expected,
-            "gte": lambda: actual >= expected,
-        }[op]()
-    except TypeError:
-        return False
+    """The four orderings. `_compare` catches what they raise."""
+    return {
+        "lt": lambda: actual < expected,
+        "lte": lambda: actual <= expected,
+        "gt": lambda: actual > expected,
+        "gte": lambda: actual >= expected,
+    }[op]()
 
 
 #: Comparisons that work on any two values. A table rather than a chain of
@@ -121,9 +113,18 @@ def _compare(op: str, actual: Any, expected: Any) -> bool:
         # "is the risk high" about a node that produced no risk has a perfectly
         # good answer: no.
         return False
-    if op in _DIRECT:
-        return _DIRECT[op](actual, expected)
-    return _ordered(op, actual, expected)
+    # Comparing a string to a number raises in Python, and a workflow author's
+    # typo must not surface as a TypeError from inside the runner. It is a
+    # comparison that does not hold. Caught here, around every operator, and
+    # not inside the orderings alone: until CHY-327 only those were wrapped,
+    # and `7 in "low,medium"` — a string where a list was meant — raised
+    # between the executor and the recording of its result (R2-04).
+    try:
+        if op in _DIRECT:
+            return _DIRECT[op](actual, expected)
+        return _ordered(op, actual, expected)
+    except TypeError:
+        return False
 
 
 def _check_combinator(condition: Mapping[str, Any], depth: int) -> bool:

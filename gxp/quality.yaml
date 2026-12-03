@@ -1,0 +1,252 @@
+# The words of the quality manual (CHY-292) that scripts/gxp_docs.py puts into
+# its two generated tables, in English and German.
+#
+# templates, jobs: what each included template and each job of .gitlab-ci.yml
+#   checks. Stage, branch and whether a failure stops the pipeline are read from
+#   .gitlab-ci.yml itself; only the purpose is written here. A job without
+#   words, or words for a job that is gone, stops the generator.
+# procedures: one entry per key of REQUIRED_PROCEDURES in scripts/gxp_docs.py.
+#   status: written (where it is written is named), partial (written in part;
+#   `gap` says what is missing), planned (a ticket; `gap` says what is missing),
+#   open (no ticket yet; `gap` says what is missing). `where` names files of
+#   this repository, optionally followed by the section; each must exist.
+#   tests/test_gxp_quality_manual.py holds these rules and shows them firing.
+
+templates:
+  Jobs/SAST.gitlab-ci.yml:
+    en: Static analysis of the source code for security weaknesses (semgrep); findings are read in the job's report.
+    de: Statische Analyse des Quellcodes auf Sicherheitsschwächen (semgrep); Befunde stehen im Bericht des Jobs.
+  Jobs/Secret-Detection.gitlab-ci.yml:
+    en: Searches the repository for credentials committed by mistake (gitleaks).
+    de: Sucht im Repository nach versehentlich eingecheckten Zugangsdaten (gitleaks).
+  Jobs/Container-Scanning.gitlab-ci.yml:
+    en: Known vulnerabilities of the base image; the image of the product itself is not scanned yet.
+    de: Bekannte Schwachstellen des Basis-Images; das Image des Produkts selbst wird noch nicht geprüft.
+
+jobs:
+  test:
+    en: The linter (ruff) and the unit tests, which need no services.
+    de: Der Linter (ruff) und die Unit-Tests, die keine Dienste brauchen.
+  integration:
+    en: All migrations from the first, then the integration tests against PostgreSQL and Redis as the runtime role, then the running API fuzzed from its own contracts; a finding fails the job.
+    de: Alle Migrationen ab der ersten, dann die Integrationstests gegen PostgreSQL und Redis als Laufzeitrolle, dann die laufende API aus ihren eigenen Verträgen gefuzzt; ein Fund lässt den Job fehlschlagen.
+  quickstart:
+    en: Builds the quickstart, starts it as a newcomer would and walks through the README with a real model.
+    de: Baut den Schnellstart, startet ihn wie ein neuer Nutzer und geht die README mit einem echten Modell durch.
+  quality:
+    en: The quality gate — coverage and counts of findings compared with the committed baseline; a count may fall, not rise.
+    de: Die Qualitätsschranke — Abdeckung und Befundzahlen gegen die committete Grundlinie; eine Zahl darf sinken, nicht steigen.
+  audit:advisory:
+    en: Known vulnerabilities of the dependencies (pip-audit) and spelling; reports, because a new advisory is not the fault of the change under test.
+    de: Bekannte Schwachstellen der Abhängigkeiten (pip-audit) und Rechtschreibung; meldet nur, weil eine neue Meldung nicht der geprüften Änderung anzulasten ist.
+  sbom:
+    en: Writes the software bill of materials of the Python dependencies and checks it against the schema and the declared dependencies; kept for a year.
+    de: Schreibt die Stückliste der Python-Abhängigkeiten und prüft sie gegen das Schema und die erklärten Abhängigkeiten; ein Jahr aufbewahrt.
+  test:banking:
+    en: The tests of the retiring banking pilot.
+    de: Die Tests des auslaufenden Banking-Piloten.
+  test:study:
+    en: The tests of the retiring study pilot.
+    de: Die Tests des auslaufenden Studien-Piloten.
+  deploy:dev:
+    en: Deploys to the development stage of the reference installation, migrates, and checks version and migration state.
+    de: Spielt auf die Entwicklungsstufe der Referenzinstallation ein, migriert und prüft Version und Migrationsstand.
+  verify:dev:
+    en: The end-to-end check against the deployed development stage, every answer against the contract.
+    de: Die Ende-zu-Ende-Prüfung gegen die eingespielte Entwicklungsstufe, jede Antwort gegen den Vertrag.
+  deploy:test:
+    en: Deploys to the test stage of the reference installation, migrates, and checks version and migration state.
+    de: Spielt auf die Teststufe der Referenzinstallation ein, migriert und prüft Version und Migrationsstand.
+  verify:test:
+    en: The end-to-end check against the deployed test stage.
+    de: Die Ende-zu-Ende-Prüfung gegen die eingespielte Teststufe.
+  publish:next:
+    en: Exports the tested state as the public branch `next`; exit code 3 means a security fix under embargo holds it back.
+    de: Exportiert den getesteten Stand als öffentlichen Branch `next`; Exit-Code 3 heißt, eine Sicherheitskorrektur unter Sperre hält ihn zurück.
+  deploy:prod:
+    en: Deploys a release to the production stage of the reference installation.
+    de: Spielt ein Release auf die Produktionsstufe der Referenzinstallation ein.
+  verify:prod:
+    en: Reads only — the production stage answers with the version of `main`, and protected routes refuse without a token.
+    de: Liest nur — die Produktionsstufe antwortet mit der Version von `main`, geschützte Routen verweigern ohne Token.
+
+procedures:
+  development:
+    name:
+      en: Development and coding standards
+      de: Entwicklung und Programmierstandards
+    status: written
+    where: [CONVENTIONS.md, gxp/quality-manual.md §4]
+  requirements:
+    name:
+      en: Requirements and traceability
+      de: Anforderungen und Rückverfolgung
+    status: written
+    where: [CONVENTIONS.md §9, scripts/requirements.py, REQUIREMENTS.md]
+  verification:
+    name:
+      en: Verification and testing
+      de: Verifizierung und Test
+    status: partial
+    where: [CONVENTIONS.md §9, gxp/quality-manual.md §5]
+    gap:
+      en: Test evidence kept per release, a test plan, and an OQ package for the customer's installation.
+      de: Ein je Release aufbewahrter Testnachweis, ein Testplan und ein OQ-Paket für die Installation beim Kunden.
+    tickets: [CHY-293]
+  change:
+    name:
+      en: Change control
+      de: Änderungskontrolle
+    status: partial
+    where: [CONVENTIONS.md §11, gxp/quality-manual.md §6]
+    gap:
+      en: A recorded impact assessment per change, and an agreed interface to the customer's change control.
+      de: Eine aufgezeichnete Auswirkungsbewertung je Änderung und eine vereinbarte Schnittstelle zur Änderungskontrolle des Kunden.
+  emergency_change:
+    name:
+      en: Emergency change (security fix)
+      de: Notfalländerung (Sicherheitskorrektur)
+    status: partial
+    where: [SECURITY.md, scripts/public_snapshot.py, gxp/quality-manual.md §6.4]
+    gap:
+      en: A security release from `main` outside the regular flow, with maximum periods for the remedy.
+      de: Ein Sicherheitsrelease aus `main` außerhalb des regulären Flusses, mit Höchstfristen für die Abhilfe.
+    tickets: [CHY-12]
+  release:
+    name:
+      en: Release
+      de: Release
+    status: partial
+    where: [scripts/public_snapshot.py, CHANGELOG.md, gxp/quality-manual.md §7]
+    gap:
+      en: A release package per version — approval record with criteria, known defects, test summary, SBOM as attachment.
+      de: Ein Release-Paket je Version — Freigabevermerk mit Kriterien, bekannte Fehler, Testzusammenfassung, SBOM als Anlage.
+    tickets: [CHY-296]
+  documents:
+    name:
+      en: Document control
+      de: Dokumentenlenkung
+    status: partial
+    where: [gxp/quality-manual.md §8, scripts/gxp_docs.py]
+    gap:
+      en: The architecture documentation and the whitepaper are changed in their repository without a merge request.
+      de: Die Architekturdokumentation und das Whitepaper werden in ihrem Repository ohne Merge Request geändert.
+    tickets: [CHY-306]
+  defects_capa:
+    name:
+      en: Defects, corrective and preventive action
+      de: Fehler, Korrektur- und Vorbeugemaßnahmen
+    status: partial
+    where: [CONVENTIONS.md §14, gxp/quality-manual.md §9]
+    gap:
+      en: A classification of defects by their effect on a customer's GxP records, and a record of the preventive action per defect.
+      de: Eine Einstufung von Fehlern nach ihrer Wirkung auf GxP-Aufzeichnungen des Kunden und ein Nachweis der Vorbeugemaßnahme je Fehler.
+  internal_audit:
+    name:
+      en: Internal audit
+      de: Internes Audit
+    status: open
+    gap:
+      en: A fixed rhythm, and audits by someone other than the author.
+      de: Ein fester Rhythmus und Audits durch jemand anderen als den Autor.
+  quality_plan:
+    name:
+      en: Quality plan per version
+      de: Qualitätsplan je Version
+    status: open
+    gap:
+      en: A plan per version of the quality activities and their acceptance criteria.
+      de: Ein Plan je Version mit den Qualitätsaktivitäten und ihren Abnahmekriterien.
+  security:
+    name:
+      en: Handling of vulnerabilities
+      de: Umgang mit Schwachstellen
+    status: partial
+    where: [SECURITY.md]
+    gap:
+      en: The coordinated vulnerability disclosure as a process with its records.
+      de: Die koordinierte Offenlegung von Schwachstellen als Prozess mit seinen Aufzeichnungen.
+    tickets: [CHY-20]
+  incident:
+    name:
+      en: Incident handling
+      de: Umgang mit Vorfällen
+    status: planned
+    gap:
+      en: The whole procedure.
+      de: Das ganze Verfahren.
+    tickets: [CHY-16]
+  risk:
+    name:
+      en: Risk management
+      de: Risikomanagement
+    status: partial
+    where: [gxp/quality-manual.md §10]
+    gap:
+      en: A threat model of the product, and a risk assessment of the product as a whole.
+      de: Ein Bedrohungsmodell des Produkts und eine Risikobewertung des Produkts als Ganzes.
+    tickets: [CHY-115]
+  ai_functions:
+    name:
+      en: AI functions in the life cycle
+      de: KI-Funktionen im Lebenszyklus
+    status: partial
+    where: [gxp/intended-use.md, gxp/quality-manual.md §10]
+    gap:
+      en: Detecting drift of a model's behaviour in operation.
+      de: Das Erkennen von Drift im Verhalten eines Modells im Betrieb.
+    tickets: [CHY-220]
+  training:
+    name:
+      en: Training
+      de: Schulung
+    status: open
+    gap:
+      en: A record of the qualification of whoever develops, and training of further people.
+      de: Ein Nachweis der Qualifikation dessen, der entwickelt, und die Schulung weiterer Personen.
+  suppliers:
+    name:
+      en: Suppliers and third-party components
+      de: Lieferanten und Fremdkomponenten
+    status: partial
+    where: [SECURITY.md, gxp/quality-manual.md §11]
+    gap:
+      en: A lock file, so that image, pipeline and SBOM install the same versions; an assessment of suppliers beyond their components.
+      de: Eine Lock-Datei, damit Image, Pipeline und SBOM dieselben Versionen installieren; eine Bewertung von Lieferanten über ihre Komponenten hinaus.
+    tickets: [CHY-211]
+  continuity:
+    name:
+      en: Continuity — source code access, deputy, hand-over
+      de: Fortbestand — Zugang zum Quellcode, Vertretung, Übergabe
+    status: planned
+    gap:
+      en: The whole procedure.
+      de: Das ganze Verfahren.
+    tickets: [CHY-299]
+  support:
+    name:
+      en: Support after delivery
+      de: Support nach Auslieferung
+    status: partial
+    where: [SECURITY.md, README.md]
+    gap:
+      en: A support period per version, and a support commitment.
+      de: Ein Unterstützungszeitraum je Version und eine Supportzusage.
+    tickets: [CHY-149]
+  customer_projects:
+    name:
+      en: Customer-specific development and integrations
+      de: Kundenspezifische Entwicklung und Integrationen
+    status: open
+    gap:
+      en: The whole procedure; the supplier offers no customer-specific development until it is written.
+      de: Das ganze Verfahren; bis es beschrieben ist, bietet der Lieferant keine kundenspezifische Entwicklung an.
+  independent_review:
+    name:
+      en: Review by a second person
+      de: Prüfung durch eine zweite Person
+    status: planned
+    gap:
+      en: A review of each change and an approval of each release by someone other than the author.
+      de: Eine Prüfung jeder Änderung und eine Freigabe jedes Release durch jemand anderen als den Autor.
+    tickets: [CHY-301]

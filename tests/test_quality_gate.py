@@ -183,6 +183,23 @@ class TestTheRatchetStillRatchets:
         assert not worse
         assert better
 
+    def test_a_floor_fails_when_it_falls_and_passes_when_it_rises(self):
+        """`requirement_markers` is a floor (CHY-294): fewer markers is worse,
+        even though every other count here reads the other way round."""
+        fewer = {"requirement_markers": 12, "ruff": {}}
+        more = {"requirement_markers": 14, "ruff": {}}
+        base = {"requirement_markers": 13, "ruff": {}}
+        worse, better = quality_gate.compare(fewer, base)
+        assert worse and not better
+        worse, better = quality_gate.compare(more, base)
+        assert better and not worse
+
+    def test_planned_requirements_are_a_ceiling(self):
+        """A planned requirement is a promise; more of them is worse (CHY-294)."""
+        worse, _ = quality_gate.compare({"planned_requirements": 10, "ruff": {}},
+                                        {"planned_requirements": 9, "ruff": {}})
+        assert worse
+
     def test_coverage_has_slack_but_not_unlimited_slack(self):
         small = {"coverage_percent": 73.3, "ruff": {}}
         large = {"coverage_percent": 71.0, "ruff": {}}

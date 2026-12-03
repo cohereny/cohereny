@@ -74,6 +74,7 @@ async def _actions(pool, block_id: UUID) -> list[str]:
     return [r["action"] for r in rows]
 
 
+@pytest.mark.req("REQ-GATE-002")
 async def test_whoever_edited_the_draft_cannot_approve_it_and_a_third_person_can(pool, redis):
     org = await _public_org(pool)
     author, editor, third = caller("contributor"), caller("reviewer"), caller("reviewer")
@@ -104,6 +105,7 @@ async def test_whoever_edited_the_draft_cannot_approve_it_and_a_third_person_can
     assert recorded == "second_person"
 
 
+@pytest.mark.req("REQ-GATE-002")
 async def test_a_technical_account_is_marked_by_its_group_and_approves_no_cloud_rule(
         pool, redis):
     ci = Caller(sub=f"it-ci-{uuid4().hex}", username="it ci",

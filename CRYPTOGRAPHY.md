@@ -48,11 +48,16 @@ encryption does not help against a dump taken by someone with database access.
   they prove it, belongs to the identity provider.
 - **Identifiers are not secrets.** IDs are random UUIDs (version 4). Access is decided by
   the token and the role, never by whether someone can guess an ID.
-- **The audit log is protected by the database, not by cryptography.** Triggers refuse
-  `UPDATE`, `DELETE` and `TRUNCATE` on it, and the application's database role holds none
-  of these rights, does not own the table and cannot switch a trigger off (CHY-85). There
-  is no hash chain: whoever holds the migration role or the superuser can still change
-  history, so those two credentials never reach the API (see below).
+- **The audit log is protected by the database; a hash chain shows a change to it**
+  (CHY-290, migration 055). Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE` on it, and the
+  application's database role holds none of these rights, does not own the table and cannot
+  switch a trigger off (CHY-85). Every entry gets a link at commit — SHA-256 over the link
+  before and the entry's columns —, and every workflow run that ends gets two SHA-256
+  checksums in the log, of its trace and of its content. A hash, not a signature: no key is
+  involved (E2, decided 11.11.2026, no HMAC), so whoever holds the migration role or the
+  superuser can still change history and recompute the chain after it. What shows that is a
+  head of the chain kept outside the database and checked with `cc verify --expect`
+  ([SECURITY.md](SECURITY.md)). Those two credentials never reach the API (see below).
 - **Where data may go is decided by classification, not by encryption.** Each scope has a
   data class (`public`, `internal`, `confidential`, `critical`; the strictest on the chain
   applies), each model a ceiling, and a model below the class is never called (ADR-041).
@@ -126,7 +131,7 @@ cache holds composed contexts for a short time; the pilots' input files are read
 | Client secret of each UI client | The UI's login | Identity provider, the UI's environment | No | At the identity provider, then the UI's environment |
 | Tokens of a signed-in UI user (access, refresh, ID token) | The UI's calls to the API | The UI's session store: files in the UI container, not encrypted | No | Dropped after eight hours without a request and on every redeploy of the UI; sign out ends them at the identity provider |
 | Credentials of machine clients | CI and automation (`client_credentials`) | Identity provider, the CI's secret store | No | Before their expiry |
-| Password of the runtime role (`<database>_runtime`, in `DATABASE_URL`) | The API, the purge, `cc oversight expire`, `cc actor` | Operator | Environment | `python -m migrations.roles` sets it again from the environment; then restart |
+| Password of the runtime role (`<database>_runtime`, in `DATABASE_URL`) | The API, the purge, `cc oversight expire`, `cc runs reap`, `cc actor` | Operator | Environment | `python -m migrations.roles` sets it again from the environment; then restart |
 | Password of the migration role (`<database>_migrator`) | Migrations; owns every table | Operator | Never; only the one-shot migration run | Like the runtime role |
 | Password of the database superuser | Creating the two roles above, nothing else | Operator | Never; only `python -m migrations.roles` | In PostgreSQL |
 | Password in `REDIS_URL` | Cache access | Operator | Environment | Redis first, then the environment; restart |
@@ -148,6 +153,10 @@ reached only through the gateway.
 | Pilot runs stored with the real values | Workflow runs keep placeholders (CHY-234); the LangGraph pilots do not, and neither do workflow runs started before migration 036 until their content period ends. A copy of the database shows those values | CHY-172 with CHY-179 for the banking pilot; the study pilot later (ADR-028 point 5) |
 
 ## Changes
+
+**2026-12-01** — A hash chain over the audit log and checksums of finished runs (CHY-290):
+SHA-256, no key, so no new secret in the inventory. What the chain proves rests on a head of
+it kept outside the database, by the operator ([SECURITY.md](SECURITY.md)).
 
 **2026-11-07** — Workflow runs stored with placeholders (CHY-234). The first thing Cohereny
 encrypts itself: each run's mapping, AES-256-GCM, bound to its run, under `PII_MAPPING_KEYS` —

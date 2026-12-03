@@ -60,6 +60,26 @@ async def test_the_grants_are_the_inventory(pool, table):
     assert granted == set(INVENTORY[table].access)
 
 
+@pytest.mark.parametrize("table", sorted(INVENTORY))
+async def test_the_column_updates_are_the_inventory(pool, table):
+    """Where the row is not updatable, exactly the columns the inventory lists
+    are (CHY-282, migration 053) — and none anywhere else. A column grant beside
+    a row grant would not show in has_table_privilege, and one forgotten after
+    a REVOKE would let the application rewrite a vote."""
+    if "UPDATE" in INVENTORY[table].access:
+        return
+    # From the catalog, not information_schema: that lists only the columns
+    # the asking role has some privilege on, and a table without any would
+    # look as if it had no columns.
+    columns = {row["attname"] for row in await pool.fetch(
+        "SELECT attname FROM pg_attribute WHERE attrelid = $1::regclass "
+        "AND attnum > 0 AND NOT attisdropped", table)}
+    assert columns, table
+    updatable = {column for column in columns if await pool.fetchval(
+        "SELECT has_column_privilege(current_user, $1, $2, 'UPDATE')", table, column)}
+    assert updatable == set(INVENTORY[table].update_columns)
+
+
 @pytest.mark.parametrize("statement", [
     "UPDATE audit_log SET action = 'rewritten'",
     "DELETE FROM audit_log",

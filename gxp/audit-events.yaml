@@ -1,0 +1,955 @@
+# What the audit trail records, in words: per event of kernel/audit_events.py, and
+# per field (CHY-298). The kernel holds what write_audit enforces — fields, actor,
+# target; this file holds what a customer reads, in English and German in the same
+# record, as requirements/*.yaml does. scripts/gxp_docs.py writes the event catalog of
+# gxp/records-and-audit-trail(.de).md from both, and tests/test_gxp_docs.py fails for
+# an event or a field without its text here, and for a text whose event or field is
+# gone.
+#
+# A field has one meaning across all events; where it differs by event, the text says
+# how. Run `python scripts/gxp_docs.py --write` after a change.
+events:
+  actor.provisioned:
+    en: >-
+      An account signed in for the first time and was created. The actor is the new account
+      itself.
+    de: >-
+      Ein Konto hat sich zum ersten Mal angemeldet und wurde angelegt. Akteur ist das neue
+      Konto selbst.
+  actor.role_changed:
+    en: >-
+      The role of an account changed. The actor is the account whose role changed: the change
+      comes from the identity provider's groups at sign-in or from the command line, which
+      names no person.
+    de: >-
+      Die Rolle eines Kontos hat sich geändert. Akteur ist das Konto, dessen Rolle sich geändert
+      hat: Die Änderung kommt aus den Gruppen des Identity Providers bei der Anmeldung oder
+      von der Kommandozeile, die keine Person nennt.
+  actor.service_account_changed:
+    en: >-
+      An account was marked as a technical account, or released from being one. The actor
+      is the account itself, as for a role change.
+    de: >-
+      Ein Konto wurde als technisches Konto gekennzeichnet oder die Kennzeichnung aufgehoben.
+      Akteur ist das Konto selbst, wie bei einer Rollenänderung.
+  actor.anonymized:
+    en: >-
+      An account was anonymized: its name was replaced and its link to the identity provider
+      removed; its id stays in every entry it wrote.
+    de: >-
+      Ein Konto wurde anonymisiert: Sein Name wurde ersetzt und die Verbindung zum Identity
+      Provider entfernt; seine Kennung bleibt in jedem Eintrag, den es geschrieben hat.
+  block.created:
+    en: Version 1 of a new context block was written.
+    de: Fassung 1 eines neuen Kontextblocks wurde geschrieben.
+  block.edited:
+    en: A draft version of a context block was changed in place.
+    de: >-
+      Eine Entwurfsfassung eines Kontextblocks wurde an Ort und Stelle geändert.
+  block.superseded:
+    en: >-
+      A new version of a context block replaced the current one. Written by the database function
+      that makes the version (migrations 012, 013, 016).
+    de: >-
+      Eine neue Fassung eines Kontextblocks hat die aktuelle ersetzt. Geschrieben von der
+      Datenbankfunktion, die die Fassung anlegt (Migrationen 012, 013, 016).
+  block.deprecated:
+    en: A context block was retired with all its versions.
+    de: Ein Kontextblock wurde mit allen Fassungen stillgelegt.
+  block.submitted:
+    en: A version of a context block was submitted for review.
+    de: Eine Fassung eines Kontextblocks wurde zur Prüfung eingereicht.
+  block.withdrawn:
+    en: A submitted version was taken back before anyone decided on it.
+    de: >-
+      Eine eingereichte Fassung wurde zurückgezogen, bevor jemand entschieden hat.
+  block.approved:
+    en: >-
+      A version of a context block was approved and is now active. Names the author and the
+      approver.
+    de: >-
+      Eine Fassung eines Kontextblocks wurde freigegeben und ist jetzt aktiv. Nennt Autor
+      und Freigebenden.
+  block.rejected:
+    en: A submitted version was rejected.
+    de: Eine eingereichte Fassung wurde abgelehnt.
+  retention.policy_changed:
+    en: >-
+      A retention period was set, changed or removed, from and to, with the reason given.
+    de: >-
+      Eine Aufbewahrungsfrist wurde gesetzt, geändert oder entfernt, mit altem und neuem Wert
+      und der angegebenen Begründung.
+  retention.purged:
+    en: >-
+      One purge run: what it cleared and deleted, per table, and the periods it applied. Written
+      also when nothing expired.
+    de: >-
+      Ein Löschlauf: was er je Tabelle geleert und gelöscht hat, und welche Fristen er angewandt
+      hat. Auch geschrieben, wenn nichts abgelaufen war.
+  block.promoted:
+    en: >-
+      A context block was copied into a scope above; the first entry of the copy.
+    de: >-
+      Ein Kontextblock wurde in einen Bereich darüber kopiert; der erste Eintrag der Kopie.
+  scope.created:
+    en: A scope was created.
+    de: Ein Bereich wurde angelegt.
+  scope.member_added:
+    en: An account was given a role in a scope.
+    de: Ein Konto hat eine Rolle in einem Bereich erhalten.
+  scope.member_revoked:
+    en: A membership in a scope was revoked.
+    de: Eine Mitgliedschaft in einem Bereich wurde widerrufen.
+  scope.direct_call_risk_class_set:
+    en: The risk class of direct model calls in a scope was set, from and to.
+    de: >-
+      Die Risikoklasse direkter Modellaufrufe in einem Bereich wurde gesetzt, mit altem und
+      neuem Wert.
+  scope.gxp_mode_requested:
+    en: An account asked to switch on GxP mode for a scope.
+    de: >-
+      Ein Konto hat angefragt, den GxP-Modus für einen Bereich einzuschalten.
+  scope.gxp_mode_enabled:
+    en: A second account confirmed the request; GxP mode is on and stays on.
+    de: >-
+      Ein zweites Konto hat die Anfrage bestätigt; der GxP-Modus ist an und bleibt an.
+  scope.gxp_mode_withdrawn:
+    en: >-
+      A request to switch on GxP mode was dropped before anyone confirmed it.
+    de: >-
+      Eine Anfrage, den GxP-Modus einzuschalten, wurde zurückgezogen, bevor jemand sie bestätigt
+      hat.
+  review_area.created:
+    en: A review area that votes at gates was created in a scope.
+    de: >-
+      In einem Bereich wurde ein Prüfbereich angelegt, der an Gates abstimmt.
+  review_area.member_added:
+    en: An account was added to a review area.
+    de: Ein Konto wurde einem Prüfbereich hinzugefügt.
+  review_area.member_revoked:
+    en: An account was removed from a review area.
+    de: Ein Konto wurde aus einem Prüfbereich entfernt.
+  pilot.run_started:
+    en: A pilot run was started.
+    de: Ein Pilotlauf wurde gestartet.
+  pilot.oversight_decided:
+    en: A person decided at the gate of a pilot run.
+    de: Eine Person hat am Gate eines Pilotlaufs entschieden.
+  pilot.run_cancelled:
+    en: A pilot run was cancelled.
+    de: Ein Pilotlauf wurde abgebrochen.
+  pilot.run_deleted:
+    en: A pilot run was deleted.
+    de: Ein Pilotlauf wurde gelöscht.
+  routing.fell_back:
+    en: >-
+      Another model answered than the one the routing table chose. Only on a fallback; in
+      a workflow run with the node and round.
+    de: >-
+      Ein anderes Modell hat geantwortet als das von der Routing-Tabelle gewählte. Nur bei
+      einem Ausweichen; in einem Workflow-Lauf mit Knoten und Runde.
+  workflow.config_changed:
+    en: >-
+      The configuration of a pilot changed: which model answers at which tier.
+    de: >-
+      Die Konfiguration eines Piloten hat sich geändert: welches Modell auf welcher Stufe
+      antwortet.
+  workflow.created:
+    en: A workflow was created as a draft.
+    de: Ein Workflow wurde als Entwurf angelegt.
+  workflow.activated:
+    en: >-
+      A workflow version was released, with the checksum over its graph, what the validation
+      warned about and whether its author released it.
+    de: >-
+      Eine Workflow-Fassung wurde freigegeben, mit der Prüfsumme über ihren Graphen, den
+      Warnungen der Prüfung und der Angabe, ob ihr Autor sie freigegeben hat.
+  workflow.deprecated:
+    en: >-
+      A workflow version was retired, by hand or by the release of its successor.
+    de: >-
+      Eine Workflow-Fassung wurde stillgelegt, von Hand oder durch die Freigabe ihrer Nachfolgerin.
+  workflow.run_started:
+    en: A workflow run was started.
+    de: Ein Workflow-Lauf wurde gestartet.
+  workflow.run_oversight_decided:
+    en: >-
+      A person decided at a gate of a run: approved or rejected, on which input, and what the
+      gate counts now. In GxP mode the decision is an electronic signature, and the entry names
+      the signing request and the time of the sign-in made for it. The reason given and the
+      signer's name stay with the vote, not in this entry; the entry says whether there is a
+      reason and names the gate pass whose vote holds it.
+    de: >-
+      Eine Person hat an einem Gate eines Laufs entschieden: freigegeben oder abgelehnt, über
+      welche Eingabe, und was das Gate jetzt zählt. Im GxP-Modus ist die Entscheidung eine
+      elektronische Unterschrift, und der Eintrag nennt die Unterschriftsanforderung und den
+      Zeitpunkt der Anmeldung dafür. Begründung und Name der unterschreibenden Person bleiben
+      bei der Stimme, nicht in diesem Eintrag; der Eintrag sagt, ob es eine Begründung gibt, und
+      nennt den Durchlauf des Gates, dessen Stimme sie enthält.
+  workflow.run_content_resolved:
+    en: >-
+      A person had a run's values put back in place of its placeholders. Which steps — never
+      a value.
+    de: >-
+      Eine Person hat sich die Werte eines Laufs an Stelle der Platzhalter zeigen lassen.
+      Welche Schritte, nie ein Wert.
+  workflow.run_cancelled:
+    en: >-
+      A person stopped a run. The reason stays with the run; the entry says whether one was
+      given.
+    de: >-
+      Eine Person hat einen Lauf angehalten. Die Begründung bleibt beim Lauf; der Eintrag sagt,
+      ob eine angegeben wurde.
+  workflow.run_document_received:
+    en: >-
+      A document arrived for a run and was read and scanned: size, pages and what was found
+      and replaced — never an excerpt.
+    de: >-
+      Ein Dokument ist für einen Lauf eingegangen und wurde gelesen und geprüft: Größe, Seiten
+      und was gefunden und ersetzt wurde, nie ein Auszug.
+  workflow.run_expired:
+    en: Nobody decided at a gate in time; the run ended as expired.
+    de: >-
+      Niemand hat rechtzeitig an einem Gate entschieden; der Lauf endete als abgelaufen.
+  workflow.run_escalated:
+    en: >-
+      A gate escalated along its escalation edge: after its time limit, or because the areas
+      disagreed.
+    de: >-
+      Ein Gate hat entlang seiner Eskalationskante eskaliert: nach Ablauf seiner Frist oder
+      weil die Bereiche uneins waren.
+  workflow.run_gate_reached:
+    en: 'A run reached a gate: which review level applies and why.'
+    de: 'Ein Lauf hat ein Gate erreicht: welche Prüfstufe gilt und warum.'
+  workflow.sample_reviewed:
+    en: >-
+      A person judged a drawn pass of a sample gate afterwards. The reason stays with the
+      sample; the entry names the sample and says whether a reason was given.
+    de: >-
+      Eine Person hat einen gezogenen Durchlauf eines Stichproben-Gates nachträglich beurteilt.
+      Die Begründung bleibt bei der Stichprobe; der Eintrag nennt die Stichprobe und sagt, ob
+      eine Begründung angegeben wurde.
+  direct_call.sample_reviewed:
+    en: >-
+      A person judged a direct call drawn for review. The reason stays with the sample; the
+      entry says whether one was given.
+    de: >-
+      Eine Person hat einen zur Prüfung gezogenen Direktaufruf beurteilt. Die Begründung bleibt
+      bei der Stichprobe; der Eintrag sagt, ob eine angegeben wurde.
+  workflow.loop_exhausted:
+    en: A loop used up its limit; where the run went on, or that it failed.
+    de: >-
+      Eine Schleife hat ihre Grenze aufgebraucht; wohin der Lauf weiterging oder dass er fehlschlug.
+  workflow.version_created:
+    en: >-
+      A new draft version was made from a released one, with the reason given.
+    de: >-
+      Aus einer freigegebenen Fassung wurde eine neue Entwurfsfassung gemacht, mit der angegebenen
+      Begründung.
+  workflow.node_changed:
+    en: 'A node of a draft was changed: which fields, never the values.'
+    de: >-
+      Ein Knoten eines Entwurfs wurde geändert: welche Felder, nie die Werte.
+  workflow.node_removed:
+    en: A node of a draft was removed, and with it the edges that touched it.
+    de: >-
+      Ein Knoten eines Entwurfs wurde entfernt, mit ihm die Kanten, die ihn berührten.
+  workflow.node_added:
+    en: >-
+      A node was added to a draft: its settings, and by name only the free-text fields that
+      are set.
+    de: >-
+      Einem Entwurf wurde ein Knoten hinzugefügt: seine Einstellungen, und die gesetzten Freitextfelder
+      nur mit Namen.
+  workflow.connection_added:
+    en: An edge was added to a draft.
+    de: Einem Entwurf wurde eine Kante hinzugefügt.
+  workflow.connection_removed:
+    en: An edge was removed from a draft.
+    de: Aus einem Entwurf wurde eine Kante entfernt.
+  workflow.run_completed:
+    en: The engine ended a run as complete.
+    de: Die Ausführung hat einen Lauf als abgeschlossen beendet.
+  workflow.run_failed:
+    en: >-
+      The engine ended a run as failed: at which node and why, in one word — never the error
+      text.
+    de: >-
+      Die Ausführung hat einen Lauf als fehlgeschlagen beendet: an welchem Knoten und warum,
+      in einem Wort, nie der Fehlertext.
+  direct_call.answered:
+    en: >-
+      A direct model call was answered: which model was chosen and which answered, with which
+      context. Never prompt or answer.
+    de: >-
+      Ein direkter Modellaufruf wurde beantwortet: welches Modell gewählt war und welches
+      antwortete, mit welchem Kontext. Nie Prompt oder Antwort.
+  workflow.signing_requested:
+    en: >-
+      In GxP mode, a person asked to sign one decision at a gate before signing in again at the
+      identity provider: which gate, which decision, the checksum of the input and until when.
+      The decision's own entry names the same request. Never a name or a token.
+    de: >-
+      Im GxP-Modus hat eine Person verlangt, eine Entscheidung an einem Gate zu unterschreiben,
+      bevor sie sich beim Identity Provider neu anmeldet: welches Gate, welche Entscheidung, die
+      Prüfsumme der Eingabe und bis wann. Der Eintrag der Entscheidung nennt dieselbe
+      Anforderung. Nie ein Name oder ein Token.
+  audit_log.exported:
+    en: >-
+      A person exported part of the audit trail as CSV or JSONL, recorded before the first
+      line went out: the filters and the format. Filtered to one object, the entry points at
+      that object and stands in its history; otherwise at nothing. Reading a page of the trail
+      is not recorded; a copy that leaves the installation is.
+    de: >-
+      Eine Person hat einen Teil des Audit-Trails als CSV oder JSONL exportiert, aufgezeichnet,
+      bevor die erste Zeile hinausging: die Filter und das Format. Auf ein Objekt gefiltert,
+      zeigt der Eintrag auf dieses Objekt und steht in dessen Verlauf, sonst auf nichts. Das
+      Lesen einer Seite des Trails wird nicht aufgezeichnet, eine Kopie, die die Installation
+      verlässt, schon.
+  account_report.exported:
+    en: >-
+      A person took the account report — every account with its role, whether it is a
+      technical account, its memberships with their periods and the changes to them. Recorded
+      on every retrieval, before the report is returned; it points at no single account.
+    de: >-
+      Eine Person hat den Benutzerbericht abgerufen: jedes Konto mit seiner Rolle, ob es ein
+      technisches Konto ist, seine Mitgliedschaften mit ihren Zeiträumen und deren Änderungen.
+      Aufgezeichnet bei jedem Abruf, bevor der Bericht zurückgegeben wird; der Eintrag zeigt auf
+      kein einzelnes Konto.
+  workflow.run_sealed:
+    en: >-
+      A run ended, and its record was sealed in the same transaction: a SHA-256 checksum of
+      its trace and one of its content, and how many rows each table gave. `cc verify`
+      compares them with the rows. Never content, never a name.
+    de: >-
+      Ein Lauf endete, und seine Aufzeichnung wurde in derselben Transaktion versiegelt: eine
+      SHA-256-Prüfsumme seiner Spur und eine seines Inhalts, und wie viele Zeilen jede Tabelle
+      ergab. `cc verify` vergleicht sie mit den Zeilen. Nie Inhalt, nie ein Name.
+  audit_chain.verified:
+    en: >-
+      `cc verify` checked the hash chain over the audit trail and the seals of the finished
+      runs: the result, the head of the chain, and per kind how many problems it found. A
+      record that the check was made, not an anchor: the head to compare against is kept
+      outside the installation.
+    de: >-
+      `cc verify` hat die Hash-Kette über den Audit-Trail und die Siegel der beendeten Läufe
+      geprüft: das Ergebnis, den Kopf der Kette und je Art, wie viele Befunde es gab. Ein
+      Nachweis, dass geprüft wurde, kein Anker: Der Kopf, gegen den verglichen wird, wird
+      außerhalb der Installation aufbewahrt.
+fields:
+  accounts:
+    en: How many accounts the account report held.
+    de: Wie viele Konten der Benutzerbericht enthielt.
+  affected:
+    en: >-
+      Per counter, the ids of the runs and samples the purge cleared or deleted.
+    de: >-
+      Je Zähler die Kennungen der Läufe und Stichproben, die der Löschlauf geleert oder gelöscht
+      hat.
+  after_differing_votes:
+    en: >-
+      Whether the areas at the gate before disagreed; then the gate decides as drawn.
+    de: >-
+      Ob die Bereiche am Gate davor uneins waren; dann entscheidet das Gate wie gezeichnet.
+  again:
+    en: True when the account held this membership before and it was revoked.
+    de: >-
+      Wahr, wenn das Konto diese Mitgliedschaft schon einmal hatte und sie widerrufen wurde.
+  algorithm:
+    en: The checksum algorithm of the seal (`sha256`).
+    de: Das Prüfsummenverfahren des Siegels (`sha256`).
+  anchors_given:
+    en: >-
+      How many heads kept outside the installation were given to compare against (`--expect`).
+    de: >-
+      Wie viele außerhalb der Installation aufbewahrte Köpfe zum Vergleich angegeben wurden
+      (`--expect`).
+  anchors_matched:
+    en: How many of those agreed with the chain.
+    de: Wie viele davon mit der Kette übereinstimmten.
+  answered:
+    en: The model that answered.
+    de: Das Modell, das geantwortet hat.
+  approvals:
+    en: The approvals counted at the gate so far.
+    de: Die bisher am Gate gezählten Freigaben.
+  approved_by:
+    en: The account that approved the version.
+    de: Das Konto, das die Fassung freigegeben hat.
+  area:
+    en: The review area the entry is about, or the area the vote was cast for.
+    de: >-
+      Der Prüfbereich, um den es geht, oder der Bereich, für den die Stimme abgegeben wurde.
+  area_id:
+    en: The id of the review area.
+    de: Die Kennung des Prüfbereichs.
+  areas:
+    en: The review areas the gate names.
+    de: Die Prüfbereiche, die das Gate nennt.
+  attempts:
+    en: The models tried in order, each with the kind of failure.
+    de: Die versuchten Modelle der Reihe nach, je mit der Art des Fehlers.
+  authenticated_at:
+    en: >-
+      In GxP mode, when the person signed in again for this signature (the token's
+      `auth_time`); null outside GxP mode.
+    de: >-
+      Im GxP-Modus der Zeitpunkt, zu dem sich die Person für diese Unterschrift neu angemeldet
+      hat (`auth_time` des Tokens); außerhalb des GxP-Modus leer.
+  author_id:
+    en: The account that wrote the version.
+    de: Das Konto, das die Fassung geschrieben hat.
+  because:
+    en: 'Why the minimum review level applies: data class, risk class.'
+    de: 'Warum die Mindeststufe der Prüfung gilt: Datenklasse, Risikoklasse.'
+  block_type:
+    en: The type of the context block.
+    de: Der Typ des Kontextblocks.
+  block_versions:
+    en: The context block versions sent to the model as context.
+    de: Die Fassungen der Kontextblöcke, die als Kontext an das Modell gingen.
+  bytes:
+    en: The size of the document in bytes.
+    de: Die Größe des Dokuments in Byte.
+  cause:
+    en: >-
+      Why the run failed, in one word: `node_failed`, `no_way_on`, `did_not_settle`,
+      `process_lost` or `join_never_ready`.
+    de: >-
+      Warum der Lauf fehlschlug, in einem Wort: `node_failed`, `no_way_on`, `did_not_settle`,
+      `process_lost` oder `join_never_ready`.
+  change_reason:
+    en: >-
+      The reason given for the new version, as written by the person. Required in a scope in
+      GxP mode.
+    de: >-
+      Die Begründung für die neue Fassung, wie die Person sie geschrieben hat. Im GxP-Modus
+      Pflicht.
+  changes_since:
+    en: From when the account report lists the changes; null for all of them.
+    de: Ab wann der Benutzerbericht die Änderungen aufführt; leer für alle.
+  characters:
+    en: The number of characters read from the document.
+    de: Die Zahl der aus dem Dokument gelesenen Zeichen.
+  chosen:
+    en: The model the routing table chose.
+    de: Das Modell, das die Routing-Tabelle gewählt hat.
+  condition:
+    en: The condition of the edge, as configured.
+    de: Die Bedingung der Kante, wie konfiguriert.
+  config_version:
+    en: The version of the pilot configuration the run used.
+    de: Die Fassung der Pilot-Konfiguration, die der Lauf benutzt hat.
+  connection_id:
+    en: The id of the edge.
+    de: Die Kennung der Kante.
+  connections:
+    en: The number of edges copied into the new version.
+    de: Die Zahl der Kanten, die in die neue Fassung kopiert wurden.
+  connections_removed:
+    en: The edges removed with the node, by the refs of their ends.
+    de: Die mit dem Knoten entfernten Kanten, benannt nach ihren Enden.
+  content_sha256:
+    en: >-
+      At a gate decision or a signing request: the checksum of the gate's input the decision or
+      the request refers to. In a seal: the checksum of the run's content at its end — inputs,
+      outputs, reasons, documents.
+    de: >-
+      Bei einer Entscheidung am Gate oder einer Unterschriftsanforderung: die Prüfsumme der
+      Eingabe am Gate, auf die sich die Entscheidung oder die Anforderung bezieht. In einem
+      Siegel: die Prüfsumme des Inhalts des Laufs an seinem Ende — Eingaben, Ausgaben,
+      Begründungen, Dokumente.
+  counts:
+    en: Per table, how many rows the purge cleared or deleted.
+    de: Je Tabelle, wie viele Zeilen der Löschlauf geleert oder gelöscht hat.
+  data_class:
+    en: The data class of the workflow's scope.
+    de: Die Datenklasse des Bereichs, zu dem der Workflow gehört.
+  decided_by:
+    en: The account that decided.
+    de: Das Konto, das entschieden hat.
+  decision:
+    en: 'The decision: `approved` or `rejected`.'
+    de: 'Die Entscheidung: `approved` oder `rejected`.'
+  definition_digest:
+    en: The checksum over the released graph.
+    de: Die Prüfsumme über den freigegebenen Graphen.
+  digest_algorithm:
+    en: The algorithm of `definition_digest`.
+    de: Das Verfahren von `definition_digest`.
+  document_max_bytes:
+    en: The size limit of a document node.
+    de: Die Größengrenze eines Dokument-Knotens.
+  document_max_pages:
+    en: The page limit of a document node.
+    de: Die Seitengrenze eines Dokument-Knotens.
+  document_name:
+    en: The document a document node expects.
+    de: Das Dokument, das ein Dokument-Knoten erwartet.
+  documents_expected:
+    en: The documents the run waits for. Only when there are any.
+    de: Die Dokumente, auf die der Lauf wartet. Nur, wenn es welche gibt.
+  drawn:
+    en: >-
+      Whether this pass of a sample gate was drawn for review. Only at a sample gate.
+    de: >-
+      Ob dieser Durchlauf eines Stichproben-Gates zur Prüfung gezogen wurde. Nur an einem
+      Stichproben-Gate.
+  effective:
+    en: >-
+      The risk class that applies in the scope after the change, inherited included.
+    de: >-
+      Die Risikoklasse, die im Bereich nach der Änderung gilt, Vererbung eingeschlossen.
+  electronic_signature:
+    en: >-
+      Whether the decision is an electronic signature: true in a scope in GxP mode.
+    de: >-
+      Ob die Entscheidung eine elektronische Unterschrift ist: wahr in einem Bereich im GxP-
+      Modus.
+  entries:
+    en: How many entries of the audit trail the check read.
+    de: Wie viele Einträge des Audit-Trails die Prüfung gelesen hat.
+  execution_id:
+    en: >-
+      The pass of the gate the decision was cast on. With the account that decided, it names
+      the vote that holds the reason.
+    de: >-
+      Der Durchlauf des Gates, über den entschieden wurde. Mit dem entscheidenden Konto nennt
+      er die Stimme, die die Begründung enthält.
+  execution_mode:
+    en: 'How the edge is taken: in sequence or in parallel.'
+    de: 'Wie die Kante genommen wird: nacheinander oder parallel.'
+  expires_at:
+    en: >-
+      Until when the signing request can be used.
+    de: >-
+      Bis wann die Unterschriftsanforderung gilt.
+  fell_back:
+    en: Whether another model answered than the one chosen.
+    de: Ob ein anderes Modell geantwortet hat als das gewählte.
+  fields:
+    en: The names of the fields that changed or are set — never their values.
+    de: Die Namen der geänderten oder gesetzten Felder, nie ihre Werte.
+  findings:
+    en: The identifiers found in the document, counted by kind and rule.
+    de: Die im Dokument gefundenen Bezeichner, gezählt nach Art und Regel.
+  form:
+    en: The form of the seal, which says which tables and columns its checksums cover.
+    de: Die Form des Siegels, die sagt, welche Tabellen und Spalten seine Prüfsummen abdecken.
+  format:
+    en: >-
+      The format of the export: `csv` or `jsonl` for the audit trail, `json` or `csv` for the
+      account report.
+    de: >-
+      Das Format des Exports: `csv` oder `jsonl` beim Audit-Trail, `json` oder `csv` beim
+      Benutzerbericht.
+  four_eyes:
+    en: >-
+      How four eyes was satisfied for a data-flow block, or that it is required.
+    de: >-
+      Wie vier Augen für einen Datenfluss-Block erfüllt wurde, oder dass sie nötig sind.
+  from:
+    en: The value before the change.
+    de: Der Wert vor der Änderung.
+  from_block_id:
+    en: The block the promoted block was copied from.
+    de: Der Block, von dem der hochgestufte Block kopiert wurde.
+  from_keep_days:
+    en: The retention period before the change, in days.
+    de: Die Aufbewahrungsfrist vor der Änderung, in Tagen.
+  from_scope_id:
+    en: The scope the promoted block came from.
+    de: Der Bereich, aus dem der hochgestufte Block kam.
+  from_status:
+    en: The status before the change.
+    de: Der Status vor der Änderung.
+  from_version:
+    en: The version the new one was made from.
+    de: Die Fassung, aus der die neue gemacht wurde.
+  from_workflow_id:
+    en: The id of the version the new one was made from.
+    de: Die Kennung der Fassung, aus der die neue gemacht wurde.
+  function:
+    en: The calculation step a function node runs.
+    de: Der Rechenschritt, den ein Funktionsknoten ausführt.
+  function_version:
+    en: The version of that calculation step.
+    de: Die Fassung dieses Rechenschritts.
+  gate:
+    en: The review level of the gate as drawn.
+    de: Die Prüfstufe des Gates wie gezeichnet.
+  had_policy:
+    en: Whether a period was set before.
+    de: Ob vorher eine Frist gesetzt war.
+  head:
+    en: >-
+      The head of the chain as `seq:hash` when the check began: the value to keep outside the
+      installation and give to a later check. Null for an empty chain. This entry is the next
+      link.
+    de: >-
+      Der Kopf der Kette als `seq:hash` zu Beginn der Prüfung: der Wert, der außerhalb der
+      Installation aufbewahrt und einer späteren Prüfung mitgegeben wird. Leer bei einer
+      leeren Kette. Dieser Eintrag ist das nächste Glied.
+  in_flight:
+    en: >-
+      In a cancellation: whether the run was still working. In a run that `cc runs reap` ended:
+      the nodes that were running when its process stopped.
+    de: >-
+      Bei einem Abbruch: ob der Lauf noch arbeitete. Bei einem Lauf, den `cc runs reap` beendet
+      hat: die Knoten, die liefen, als sein Prozess endete.
+  input_file:
+    en: The input file of the pilot run.
+    de: Die Eingabedatei des Pilotlaufs.
+  installation:
+    en: The installation-wide period applied, in days.
+    de: Die angewandte Frist der Installation, in Tagen.
+  is_service_account:
+    en: Whether the account is a technical account.
+    de: Ob das Konto ein technisches Konto ist.
+  iteration:
+    en: The round of the loop the node ran in.
+    de: Die Runde der Schleife, in der der Knoten lief.
+  join_policy:
+    en: How a node with several inputs waits for them.
+    de: Wie ein Knoten mit mehreren Eingängen auf sie wartet.
+  label:
+    en: The label of the edge.
+    de: Die Beschriftung der Kante.
+  last_seen:
+    en: >-
+      In a run that `cc runs reap` ended: its last sign of life.
+    de: >-
+      Bei einem Lauf, den `cc runs reap` beendet hat: sein letztes Lebenszeichen.
+  legal_basis:
+    en: The legal basis named for the anonymization.
+    de: Die für die Anonymisierung genannte Rechtsgrundlage.
+  level:
+    en: The review level that applies at the gate.
+    de: Die Prüfstufe, die am Gate gilt.
+  lineage_id:
+    en: The id shared by all versions of one workflow.
+    de: Die Kennung, die alle Fassungen eines Workflows teilen.
+  links:
+    en: How many links of the chain the check recomputed.
+    de: Wie viele Glieder der Kette die Prüfung nachgerechnet hat.
+  loop_limit:
+    en: The loop limit of the edge.
+    de: Die Schleifengrenze der Kante.
+  meaning:
+    en: >-
+      The meaning a decision at this gate carries as a signature, as the gate's
+      `signature_meaning` sets it; null where the gate sets none.
+    de: >-
+      Die Bedeutung, die eine Entscheidung an diesem Gate als Unterschrift trägt, wie
+      `signature_meaning` am Gate sie festlegt; leer, wo das Gate keine festlegt.
+  media_type:
+    en: The media type of the document.
+    de: Der Medientyp des Dokuments.
+  member_id:
+    en: The account whose membership changed.
+    de: Das Konto, dessen Mitgliedschaft sich geändert hat.
+  minimum:
+    en: The minimum review level from data class and risk class.
+    de: Die Mindeststufe der Prüfung aus Datenklasse und Risikoklasse.
+  mode:
+    en: '`direct` when the scope publishes without review.'
+    de: '`direct`, wenn der Bereich ohne Prüfung veröffentlicht.'
+  name:
+    en: The name of the workflow, or the file name of the document.
+    de: Der Name des Workflows oder der Dateiname des Dokuments.
+  node_id:
+    en: 'The id of the node (for a gate decision: of the gate).'
+    de: 'Die Kennung des Knotens (bei einer Entscheidung am Gate: des Gates).'
+  node_ref:
+    en: The node, by its name in the graph.
+    de: Der Knoten, mit seinem Namen im Graphen.
+  node_type:
+    en: The type of the node, or of the scope node.
+    de: Der Typ des Knotens oder des Bereichsknotens.
+  nodes:
+    en: The nodes concerned, by name; for a new version, how many were copied.
+    de: >-
+      Die betroffenen Knoten, mit Namen; bei einer neuen Fassung, wie viele kopiert wurden.
+  on_timeout:
+    en: What the gate does when its time limit passes.
+    de: Was das Gate tut, wenn seine Frist abläuft.
+  overrides:
+    en: The settings the starter changed for this pilot run.
+    de: Die Einstellungen, die der Starter für diesen Pilotlauf geändert hat.
+  owner_id:
+    en: The account the pilot run belonged to.
+    de: Das Konto, dem der Pilotlauf gehörte.
+  pages:
+    en: The number of pages of the document.
+    de: Die Seitenzahl des Dokuments.
+  parent_id:
+    en: The scope above the new one.
+    de: Der Bereich über dem neuen.
+  pilot_name:
+    en: The pilot that ran.
+    de: Der Pilot, der lief.
+  previous_role:
+    en: The role the account held before it was anonymized.
+    de: Die Rolle, die das Konto vor der Anonymisierung hatte.
+  privacy_level:
+    en: The data class of the new scope.
+    de: Die Datenklasse des neuen Bereichs.
+  problems:
+    en: >-
+      Per kind, how many problems the check found in the chain, in its protection and in the
+      seals of the runs; empty when it found none.
+    de: >-
+      Je Art, wie viele Befunde die Prüfung in der Kette, in ihrem Schutz und in den Siegeln der
+      Läufe ergab; leer, wenn es keine gab.
+  query:
+    en: >-
+      The filters of the export: target, kind of target, account, actions, period and order,
+      and whether reasons were searched — never the text searched for.
+    de: >-
+      Die Filter des Exports: Ziel, Art des Ziels, Konto, Aktionen, Zeitraum und Reihenfolge,
+      und ob in Begründungen gesucht wurde, nie der gesuchte Text.
+  reason:
+    en: >-
+      Why. Free text as the person wrote it for block transitions, a withdrawn GxP mode request,
+      a new workflow version and a change of a retention period — for the last two required in
+      GxP mode, otherwise null where none was given; a keyword for expiry and escalation
+      (`timeout`, `content_period`, `votes_differ`).
+    de: >-
+      Warum. Freitext, wie die Person ihn schrieb, bei Übergängen eines Blocks, einer zurückgezogenen
+      Anfrage zum GxP-Modus, einer neuen Workflow-Fassung und einer Änderung einer
+      Aufbewahrungsfrist — bei den letzten beiden im GxP-Modus Pflicht, sonst leer, wo keine
+      angegeben wurde; ein Schlüsselwort bei Ablauf und Eskalation (`timeout`,
+      `content_period`, `votes_differ`).
+  reason_given:
+    en: >-
+      Whether a reason was given. The reason itself is not in the audit trail: it stays with
+      what it is about — the vote at the gate, the stopped run, the judged sample — as content,
+      and goes when the content period ends. Required in a scope in GxP mode.
+    de: >-
+      Ob eine Begründung angegeben wurde. Die Begründung selbst steht nicht im Audit-Trail: Sie
+      bleibt bei dem, worum es geht — der Stimme am Gate, dem angehaltenen Lauf, der
+      beurteilten Stichprobe — als Inhalt und geht, wenn die Inhaltsfrist endet. Im GxP-Modus
+      Pflicht.
+  redactions:
+    en: How many identifiers were replaced by placeholders, per category.
+    de: Wie viele Bezeichner durch Platzhalter ersetzt wurden, je Kategorie.
+  released_oversight_gate:
+    en: Whether cancelling released a pilot run waiting at its gate.
+    de: Ob der Abbruch einen am Gate wartenden Pilotlauf freigegeben hat.
+  removed:
+    en: 'True: the period was removed, the inherited one applies again.'
+    de: 'Wahr: die Frist wurde entfernt, die geerbte gilt wieder.'
+  request_id:
+    en: The request to switch on GxP mode.
+    de: Die Anfrage, den GxP-Modus einzuschalten.
+  requested_at:
+    en: When that request was made.
+    de: Wann diese Anfrage gestellt wurde.
+  requested_by:
+    en: The account that made that request.
+    de: Das Konto, das diese Anfrage gestellt hat.
+  required:
+    en: >-
+      What the gate needs: the number of approvals, or the areas that must vote.
+    de: >-
+      Was das Gate braucht: die Zahl der Freigaben oder die Bereiche, die abstimmen müssen.
+  result:
+    en: 'The result of the check: `ok` or `problems_found`.'
+    de: 'Das Ergebnis der Prüfung: `ok` oder `problems_found`.'
+  retention_class:
+    en: The retention class whose period changed.
+    de: Die Aufbewahrungsklasse, deren Frist sich geändert hat.
+  retired_versions:
+    en: The versions retired with the block.
+    de: Die Fassungen, die mit dem Block stillgelegt wurden.
+  review_areas:
+    en: The review areas a gate node names.
+    de: Die Prüfbereiche, die ein Gate-Knoten nennt.
+  review_role:
+    en: The review level a gate node is drawn with.
+    de: Die Prüfstufe, mit der ein Gate-Knoten gezeichnet ist.
+  review_sample_rate:
+    en: The share of passes a sample gate draws.
+    de: Der Anteil der Durchläufe, den ein Stichproben-Gate zieht.
+  review_timeout:
+    en: The time limit of a gate node, in seconds.
+    de: Die Frist eines Gate-Knotens, in Sekunden.
+  risk_class:
+    en: The risk class of the workflow.
+    de: Die Risikoklasse des Workflows.
+  role:
+    en: The role granted or held.
+    de: Die vergebene oder gehaltene Rolle.
+  rows:
+    en: Per table of the run's record, how many rows the seal covers.
+    de: Je Tabelle der Aufzeichnung des Laufs, wie viele Zeilen das Siegel abdeckt.
+  run_failed:
+    en: Whether the run failed because the loop was used up.
+    de: Ob der Lauf fehlschlug, weil die Schleife aufgebraucht war.
+  runs:
+    en: >-
+      Per outcome, how many finished runs the check of the seals counted: `sealed`, `intact`,
+      `content_cleared`, `deleted`, `unconfirmed` (gone or cleared, and only a purge that named
+      its runs by a hash accounts for it) and `finished_unsealed` (ended before migration 055).
+    de: >-
+      Je Ergebnis, wie viele beendete Läufe die Prüfung der Siegel gezählt hat: `sealed`,
+      `intact`, `content_cleared`, `deleted`, `unconfirmed` (gelöscht oder geleert, und nur ein
+      Löschlauf, der seine Läufe mit einem Hash nannte, erklärt es) und `finished_unsealed`
+      (vor Migration 055 beendet).
+  sample_id:
+    en: >-
+      At a direct call: the sample drawn from it for review, if one was drawn. At a verdict on
+      a sample gate: the sample judged.
+    de: >-
+      Bei einem Direktaufruf: die daraus zur Prüfung gezogene Stichprobe, falls eine gezogen
+      wurde. Bei einem Urteil an einem Stichproben-Gate: die beurteilte Stichprobe.
+  sample_rate:
+    en: The share of passes or calls drawn for review.
+    de: Der Anteil der Durchläufe oder Aufrufe, der zur Prüfung gezogen wird.
+  scope_id:
+    en: The scope concerned.
+    de: Der betroffene Bereich.
+  scope_path:
+    en: The path of the new scope.
+    de: Der Pfad des neuen Bereichs.
+  scopes_with_own_period:
+    en: How many scopes had a period of their own.
+    de: Wie viele Bereiche eine eigene Frist hatten.
+  sections:
+    en: The sections of the pilot configuration that changed.
+    de: Die geänderten Abschnitte der Pilot-Konfiguration.
+  self:
+    en: Whether the account ended its own membership.
+    de: Ob das Konto die eigene Mitgliedschaft beendet hat.
+  self_approved:
+    en: >-
+      Whether the person who started the run, made the call or wrote the version approved it
+      themselves: true or false, null where that could not be established. Outside GxP mode
+      such an approval is accepted and marked; in GxP mode it is refused.
+    de: >-
+      Ob die Person, die den Lauf gestartet, den Aufruf gemacht oder die Fassung geschrieben
+      hat, selbst freigegeben hat: wahr oder falsch, leer, wo sich das nicht feststellen ließ.
+      Außerhalb des GxP-Modus wird eine solche Freigabe angenommen und gekennzeichnet, im GxP-
+      Modus abgewiesen.
+  signature_meaning:
+    en: >-
+      At a gate: the meaning a decision there carries as a signature in GxP mode.
+    de: >-
+      An einem Gate: die Bedeutung, die eine Entscheidung dort im GxP-Modus als Unterschrift
+      trägt.
+  signing_request:
+    en: >-
+      The id of the signing request made before the sign-in; in the request's own entry, its
+      id. Null outside GxP mode.
+    de: >-
+      Die Kennung der Unterschriftsanforderung, die vor der Anmeldung gestellt wurde; im
+      Eintrag der Anforderung selbst deren Kennung. Außerhalb des GxP-Modus leer.
+  source:
+    en: >-
+      Where the change came from: the identity provider's groups at sign-in, or the command
+      line.
+    de: >-
+      Woher die Änderung kam: Gruppen des Identity Providers bei der Anmeldung oder Kommandozeile.
+  source_node_ref:
+    en: The node the edge leaves.
+    de: Der Knoten, von dem die Kante ausgeht.
+  started_by:
+    en: The account that started the run.
+    de: Das Konto, das den Lauf gestartet hat.
+  started_by_canceller:
+    en: Whether whoever cancelled the run had started it.
+    de: Ob, wer den Lauf abbrach, ihn auch gestartet hatte.
+  started_by_reader:
+    en: Whether whoever read the values had started the run.
+    de: Ob, wer die Werte las, den Lauf auch gestartet hatte.
+  status:
+    en: >-
+      For a deleted pilot run: its status when it was deleted. For a sealed run: the status it
+      ended with.
+    de: >-
+      Bei einem gelöschten Pilotlauf: sein Status, als er gelöscht wurde. Bei einem
+      versiegelten Lauf: der Status, mit dem er endete.
+  superseded_by:
+    en: The id of the version that replaced this one.
+    de: Die Kennung der Fassung, die diese ersetzt hat.
+  superseded_by_version:
+    en: The number of the version that replaced this one.
+    de: Die Nummer der Fassung, die diese ersetzt hat.
+  supersedes_version:
+    en: The number of the version this one replaces, if any.
+    de: Die Nummer der Fassung, die diese ersetzt, falls es eine gibt.
+  target_node_ref:
+    en: The node the edge leads to.
+    de: Der Knoten, zu dem die Kante führt.
+  target_workflow_id:
+    en: The sub-workflow a node starts.
+    de: Der Sub-Workflow, den ein Knoten startet.
+  target_workflow_version:
+    en: The version of that sub-workflow.
+    de: Die Fassung dieses Sub-Workflows.
+  task_type:
+    en: The task type the call or node asked for.
+    de: Der Aufgabentyp, den der Aufruf oder Knoten angefragt hat.
+  to:
+    en: >-
+      The value after the change; for an escalation the gates the run moved on to, for a used-up
+      loop the node its edge leads to.
+    de: >-
+      Der Wert nach der Änderung; bei einer Eskalation die Gates, zu denen der Lauf weiterging,
+      bei einer aufgebrauchten Schleife der Knoten, zu dem ihre Kante führt.
+  to_keep_days:
+    en: The retention period after the change, in days.
+    de: Die Aufbewahrungsfrist nach der Änderung, in Tagen.
+  to_scope_id:
+    en: The scope the block was promoted to.
+    de: Der Bereich, in den der Block hochgestuft wurde.
+  to_status:
+    en: The status after the change.
+    de: Der Status nach der Änderung.
+  to_version:
+    en: The number of the new version.
+    de: Die Nummer der neuen Fassung.
+  trace_sha256:
+    en: >-
+      The checksum of the run's trace at its end: who and when, which status, which model, the
+      votes with their signatures.
+    de: >-
+      Die Prüfsumme der Spur des Laufs an seinem Ende: wer und wann, welcher Status, welches
+      Modell, die Stimmen mit ihren Unterschriften.
+  verdict:
+    en: 'The judgement on the sample: confirmed or objected.'
+    de: 'Das Urteil über die Stichprobe: bestätigt oder beanstandet.'
+  version:
+    en: >-
+      The version of the block, workflow or configuration the entry is about.
+    de: >-
+      Die Fassung des Blocks, Workflows oder der Konfiguration, um die es geht.
+  votes:
+    en: The votes cast, by review area.
+    de: Die abgegebenen Stimmen, je Prüfbereich.
+  waiting:
+    en: >-
+      In a run ended at a join that could not fire: the nodes where tokens were left waiting.
+    de: >-
+      Bei einem Lauf, der an einem Join endete, der nicht auslösen konnte: die Knoten, an
+      denen Token warten blieben.
+  waiting_since:
+    en: When the run reached the gate.
+    de: Seit wann der Lauf am Gate wartete.
+  warnings:
+    en: >-
+      What the validation warned about in the released graph, by rule and node; the release
+      went ahead.
+    de: >-
+      Wovor die Prüfung des freigegebenen Graphen gewarnt hat, je Regel und Knoten; die
+      Freigabe ging trotzdem durch.
+  went_on_to:
+    en: The nodes the run went on to after the loop was used up.
+    de: >-
+      Die Knoten, zu denen der Lauf nach der aufgebrauchten Schleife weiterging.
+  workflow_id:
+    en: The workflow version the run belongs to.
+    de: Die Workflow-Fassung, zu der der Lauf gehört.
+  workflow_version:
+    en: The number of that workflow version.
+    de: Die Nummer dieser Workflow-Fassung.

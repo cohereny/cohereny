@@ -35,6 +35,11 @@ Each one prevents a failure that has a name.
 4. **The sub-workflow call graph is acyclic.** Cycles *inside* a workflow are
    allowed and bounded by loop_limit. A cycle between workflows is not bounded
    by anything: each call starts a fresh run with fresh counters.
+
+Besides the rules, one **warning** (CHY-325): a `wait_all` join some of whose
+branches may not be taken may never fire (`join_warnings`). It does not refuse
+activation, because whether two guards can hold together is a question about
+the data; the runner fails a run whose tokens are left at such a join.
 """
 from __future__ import annotations
 
@@ -45,6 +50,12 @@ from contexts.orchestration.errors import UnknownNodeInEdge
 from uuid import UUID
 
 MANDATORY_NODE_TYPES: tuple[str, ...] = ("context_compose", "llm_call", "human_review")
+
+#: The label that marks the fall-through of an XOR branch. A conditional
+#: branch where nothing matches and no default exists fails the run — arc42
+#: §5.6 is explicit that quietly going nowhere is not an option. Defined here
+#: since CHY-325, where the join warning reads it too; the runner imports it.
+DEFAULT_LABEL = "default"
 
 
 @dataclass(frozen=True)
@@ -298,6 +309,74 @@ def validate(graph: Graph) -> list[Violation]:
         *_check_loop_limits(graph),
         *_check_review_after_calls(graph),
     ]
+
+
+# ── the warning: a join that may never fire (CHY-325) ─────────────────────────
+
+def join_warnings(graph: Graph) -> list[Violation]:
+    """Every `wait_all` join with a branch that may not be taken.
+
+    A branch may not be taken when an edge on its way to the join may not be:
+    a guarded edge, a `default` edge, an edge with a loop_limit — and a back
+    edge, which on a later lap may arrive alone. Only edges on **some** of the
+    join's branches count. An edge every branch passes through is taken or not
+    for all of them together, so the join waits for nothing that cannot come;
+    that is what keeps a guard before the fork, or a loop around the whole
+    split, from being warned about.
+
+    A warning, not a rule: two guards that can both hold make the same shape a
+    correct parallel split, and only the data says whether they can. The rule
+    behind it is the runner's — a run whose tokens are left at a join fails
+    (`runner.plan`) — and this tells the author before the first run does.
+    """
+    back = back_edges(graph)
+    warnings = []
+    for join in graph.nodes:
+        incoming = graph.predecessors(join.id)
+        # runner.WAIT_ALL. A join with one way in has no branch to miss: its
+        # only set of edges is shared with itself, and nothing is left over.
+        if join.join_policy != "wait_all" or not incoming:
+            continue
+        branches = [_upstream(graph, edge) for edge in incoming]
+        shared = set.intersection(*branches)
+        optional = sorted(
+            (e for e in graph.edges
+             if e.id in set.union(*branches) - shared and _may_not_be_taken(e, back)),
+            key=lambda e: (graph.ref(e.source), graph.ref(e.target)))
+        if optional:
+            edges = ", ".join(f"{graph.ref(e.source)} → {graph.ref(e.target)}" for e in optional)
+            warnings.append(Violation(
+                rule="join_may_never_fire",
+                message=(
+                    f"{join.node_ref} waits for every branch, but some branches may not "
+                    f"be taken: {edges}. If one is not, the join never fires and the "
+                    f"run fails there. Where only one branch is meant to arrive, use "
+                    f"wait_any or first_wins (CHY-325)."
+                ),
+                node_ref=join.node_ref,
+            ))
+    return warnings
+
+
+def _upstream(graph: Graph, edge: Edge) -> set[UUID]:
+    """The edge and every edge on some way to it."""
+    seen = {edge.id}
+    stack = [edge.source]
+    visited: set[UUID] = set()
+    while stack:
+        node_id = stack.pop()
+        if node_id in visited:
+            continue
+        visited.add(node_id)
+        for e in graph.predecessors(node_id):
+            seen.add(e.id)
+            stack.append(e.source)
+    return seen
+
+
+def _may_not_be_taken(edge: Edge, back: set[UUID]) -> bool:
+    return (edge.has_condition or edge.label == DEFAULT_LABEL
+            or edge.loop_limit is not None or edge.id in back)
 
 
 # ── rule 4: across workflows ──────────────────────────────────────────────────

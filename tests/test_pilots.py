@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from api.main import app
@@ -629,6 +630,7 @@ def test_a_reviewer_can_release_the_oversight_gate():
         _cleanup()
 
 
+@pytest.mark.req("REQ-GATE-002")
 def test_a_technical_account_does_not_decide_at_the_pilot_gate():
     """CHY-321: the rule of the workflow gate (CHY-275) holds here too. Refused
     before anything is written, and the gate stays where it was."""

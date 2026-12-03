@@ -18,7 +18,10 @@ import pytest
 from kernel.errors import InvalidIdentifiers
 from kernel.redaction import (
     MAX_IDENTIFIERS,
+    CATEGORY_LABELS,
     SHIPPED_RULES,
+    describe_categories,
+    identifier_categories_in,
     Rule,
     identifiers_from,
     identifiers_in,
@@ -517,3 +520,52 @@ class TestResolved:
     def test_none_and_numbers_pass_through(self):
         assert resolved(None, self.MAPPING) is None
         assert resolved({"n": 1}, {}) == {"n": 1}
+
+
+# ── reading a text for what it carries, without replacing (CHY-279) ──────────
+
+class TestIdentifierCategoriesIn:
+    """For free text that lands in the audit log for good: the categories the
+    shipped rules find, never the values. Hit and near-miss per rule, with the
+    same `accept` the redaction applies — what passes there passes here."""
+
+    @pytest.mark.parametrize(("text", "category"), [
+        ("Rückfragen an erika.mustermann@example.de", "EMAIL"),
+        ("Konto DE89 3704 0044 0532 0130 00 wurde geschlossen", "IBAN"),
+        ("Rückruf +49 69 1234567 erbeten", "PHONE"),
+        ("Steuer-ID 86095742719 doppelt", "TAX_ID"),
+        ("KVNR A123456789 im Betreff", "HEALTH_INSURANCE_NUMBER"),
+        ("Antragsteller geb. 01.02.1960", "DATE_OF_BIRTH"),
+    ])
+    def test_each_shipped_rule_is_found_by_its_category(self, text, category):
+        assert identifier_categories_in(text) == (category,)
+
+    @pytest.mark.parametrize("text", [
+        "Projekt gestoppt, Budget gestrichen",
+        "a@b ohne Domain",                       # e-mail: no top-level domain
+        "Artikel AB12 CDEF GHIJ",                # IBAN pattern, too short for any country
+        "Durchwahl 0800",                        # phone: too few digits
+        "Bestellung 86095742718",                # tax id: wrong check digit
+        "Vorgang A12345678",                     # insurance number: eight digits
+        "Termin am 05.11.2026",                  # a date without the birth label
+    ])
+    def test_a_near_miss_passes_as_the_redaction_lets_it_pass(self, text):
+        assert identifier_categories_in(text) == ()
+        assert _prompt(text) == text
+
+    def test_categories_are_sorted_and_without_doubles_and_carry_no_value(self):
+        found = identifier_categories_in(
+            "a@example.de und b@example.de, Konto DE89370400440532013000")
+        assert found == ("EMAIL", "IBAN")
+        assert not any("example" in item or "DE89" in item for item in found)
+
+    def test_without_rules_nothing_is_found(self):
+        assert identifier_categories_in("a@example.de", rules=()) == ()
+
+    def test_every_shipped_rule_has_a_readable_label(self):
+        """The refusal names what was found in words; a category without a
+        label would be named by its constant."""
+        assert set(CATEGORY_LABELS) == {rule.category for rule in SHIPPED_RULES}
+        assert describe_categories(("EMAIL",)) == "an e-mail address"
+        assert describe_categories(("EMAIL", "IBAN", "PHONE")) == (
+            "an e-mail address, an IBAN and a phone number")

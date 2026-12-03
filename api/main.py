@@ -78,7 +78,24 @@ from contexts.orchestration.errors import (
     SampleAlreadyJudged,
     SampleContentPurged,
     SampleNotFound,
+    ServiceAccountMayNotActivate,
     ServiceAccountMayNotDecide,
+    # who is too close to a result to decide on it (CHY-275 part 2, CHY-284)
+    AdminMayNotDecide,
+    StarterMayNotDecide,
+    StarterNotEstablished,
+    # who may not release a workflow version in GxP mode (CHY-338)
+    AdminMayNotRelease,
+    AuthorMayNotRelease,
+    AuthorsNotEstablished,
+    # the signature at a gate (CHY-281, CHY-282)
+    GateContentDiffers,
+    GateMeaningMissing,
+    SignedContentNotNamed,
+    SignerNameMissing,
+    # a sign-in of its own for every signature (CHY-280)
+    FreshSignInRequired,
+    SigningRequestOutsideGxpMode,
     NotInReviewArea,
     ReviewAreaAmbiguous,
     ReviewAreaNotAtGate,
@@ -103,6 +120,11 @@ from contexts.orchestration.errors import (
     WorkflowInvalid,
     WorkflowNotEditable,
     WorkflowNotFound,
+    # versions of a workflow (CHY-291)
+    ComparedWorkflowNotFound,
+    WorkflowVersionInProgress,
+    WorkflowVersionRetired,
+    WorkflowVersionSourceIsDraft,
 )
 from contexts.learning.errors import (
     AnchorNotApprovable,
@@ -135,7 +157,9 @@ from kernel.errors import (
     ActorAnonymized,
     ActorGone,
     ActorNotFound,
+    MemberManagementDenied,
     MembershipExists,
+    MembershipNotFound,
     ParentScopeNotFound,
     RetentionOverrideNotFound,
     HighRiskPeriodTooShort,
@@ -150,9 +174,25 @@ from kernel.errors import (
     ScopeLoosensRiskClass,
     ScopeLoosensSampleRate,
     ActorStateInconsistent,
+    GxpModeAlreadyOn,
+    GxpModeRequestNotFound,
+    GxpModeRequestPending,
+    GxpModeRequestWithdrawn,
+    GxpModeSecondPersonRequired,
+    ReasonCarriesIdentifiers,
+    # CHY-283, CHY-302
+    GxpContentPeriodNotSet,
+    GxpPeriodShortened,
+    GxpTraceShorterThanContent,
+    ReasonRequiredInGxpMode,
+    # CHY-286
+    CursorUnknown,
+    # CHY-288
+    ServiceAccountMayNotReviewAccounts,
     KernelError,
     LastAdminProtected,
     ScopeNotFound,
+    ServiceAccountMayNotSwitchGxpMode,
     UnknownRole,
 )
 
@@ -254,6 +294,12 @@ _KERNEL_STATUS: dict[type[KernelError], int] = {
     ScopeLoosensRiskClass: 422,
     ScopeLoosensSampleRate: 422,
     MembershipExists: 409,
+    # CHY-256: nothing to revoke — not a member, or revoked already. 404 as for
+    # a review-area membership (AreaMembershipNotFound), see kernel/errors.py.
+    MembershipNotFound: 404,
+    # CHY-256: neither admin of the installation nor scope_admin of the scope or
+    # one above it. A refusal like AccessDenied, with the whole rule in its text.
+    MemberManagementDenied: 403,
     ActorStateInconsistent: 409,
     LastAdminProtected: 409,
     # Raised only on the CLI bootstrap path today. Mapped anyway: the kernel is
@@ -271,6 +317,32 @@ _KERNEL_STATUS: dict[type[KernelError], int] = {
     InvalidIdentifiers: 422,
     RedactionRuleNotApprovable: 422,
     MalformedRedactionRule: 500,
+    # The GxP mode of a scope (CHY-279). The two 403s are the four-eyes rule
+    # and the person rule, as for a data-flow block; the 409s are the state of
+    # the switch, which asking again does not change.
+    GxpModeAlreadyOn: 409,
+    GxpModeRequestPending: 409,
+    GxpModeRequestWithdrawn: 409,
+    GxpModeRequestNotFound: 404,
+    GxpModeSecondPersonRequired: 403,
+    ServiceAccountMayNotSwitchGxpMode: 403,
+    # A reason for the audit log that looks like it carries personal data: the
+    # body is the problem, as with InvalidIdentifiers.
+    ReasonCarriesIdentifiers: 422,
+    # GxP mode (CHY-283): a decision without its reason. The body is the
+    # problem, and the same request with a reason is the way out.
+    ReasonRequiredInGxpMode: 422,
+    # GxP mode (CHY-302): the periods as they are refuse the activation, the
+    # switch or the change — the installation's state, as for HighRiskPeriodTooShort.
+    GxpContentPeriodNotSet: 409,
+    GxpTraceShorterThanContent: 409,
+    GxpPeriodShortened: 409,
+    # Audit search and run list (CHY-286): `after` names nothing the caller
+    # sees. The query is the problem, as for any parameter that cannot be used.
+    CursorUnknown: 422,
+    # The account report (CHY-288): a technical account is not the person a
+    # review of access needs, whatever its role — as at a gate.
+    ServiceAccountMayNotReviewAccounts: 403,
 }
 
 
@@ -416,7 +488,35 @@ _ORCHESTRATION_STATUS: dict[type[OrchestrationError], int] = {
     SampleContentPurged: 410,
     # A technical account at a gate or a sample (CHY-275): the role is there,
     # the person is not — like ServiceAccountMayNotApprove for blocks.
+    ServiceAccountMayNotActivate: 403,
     ServiceAccountMayNotDecide: 403,
+    # Too close to the result to decide on it, in GxP mode (CHY-275 part 2,
+    # CHY-284): an admin, whoever started the run, or anyone while the starters
+    # cannot be established. The role is there, the distance is not — 403 like
+    # the technical account above.
+    AdminMayNotDecide: 403,
+    StarterMayNotDecide: 403,
+    StarterNotEstablished: 403,
+    # The same distance at the release of a workflow version (CHY-338): in GxP
+    # mode an author, an admin, or anyone while the authors are unknown.
+    AdminMayNotRelease: 403,
+    AuthorMayNotRelease: 403,
+    AuthorsNotEstablished: 403,
+    # The signature at a gate (CHY-281, CHY-282). The input read is not the
+    # input at the gate, or the gate fixes no meaning: the state refuses, 409.
+    # No checksum sent in GxP mode: the request is incomplete, 422. No full
+    # name in the token: the person is there, the manifestation is not — 403
+    # like the missing groups claim of CHY-284.
+    GateContentDiffers: 409,
+    GateMeaningMissing: 409,
+    SignedContentNotNamed: 422,
+    SignerNameMissing: 403,
+    # A sign-in of its own for every signature (CHY-280): the token is valid
+    # and the sign-in behind it was not made for this signature — 401 with the
+    # challenge of RFC 9470 (see _orchestration_error). A signing request
+    # where nothing is signed: the scope's state refuses it, 409.
+    FreshSignInRequired: 401,
+    SigningRequestOutsideGxpMode: 409,
     ReviewAreaUnresolved: 500,
     # Documents of a run (CHY-174, ADR-049). A second node for one document
     # name, a document for a run that no longer waits, one that arrived before:
@@ -443,6 +543,14 @@ _ORCHESTRATION_STATUS: dict[type[OrchestrationError], int] = {
     OversightGateMissing: 500,
     RunDidNotSettle: 500,
     UnknownNodeInEdge: 500,
+    # Versions of a workflow (CHY-291). A draft as the source, a draft already
+    # in the line, a retired version asked to run again: the state refuses, 409.
+    # The second workflow of a comparison does not exist: 404, like the target
+    # of a sub_workflow node.
+    WorkflowVersionSourceIsDraft: 409,
+    WorkflowVersionInProgress: 409,
+    WorkflowVersionRetired: 409,
+    ComparedWorkflowNotFound: 404,
 }
 
 
@@ -521,9 +629,35 @@ async def _completion_error(_request: Request, exc: CompletionError) -> JSONResp
 
 @app.exception_handler(OrchestrationError)
 async def _orchestration_error(_request: Request, exc: OrchestrationError) -> JSONResponse:
+    if isinstance(exc, FreshSignInRequired):
+        return _sign_in_required(exc)
     return JSONResponse(
         status_code=_ORCHESTRATION_STATUS.get(type(exc), 500),
         content={"detail": str(exc)},
+    )
+
+
+def _sign_in_required(exc: FreshSignInRequired) -> JSONResponse:
+    """401 with the step-up challenge of RFC 9470 (CHY-280, REQ-GATE-006).
+
+    `max_age="0"`: the authentication has to be no older than now, which is
+    RFC 9470's way of asking for a new one. Not every identity provider
+    honours it — Authentik treats 0 as unset (measured 17.11.2026) — so the
+    message names prompt=login, which does work; the rule itself is the API's
+    either way. `error` and `shortfall` are repeated in the body: a client
+    that reads only bodies must not take this for an expired token and
+    renew it, which would keep the old sign-in.
+    """
+    challenge = (
+        'Bearer error="insufficient_user_authentication", '
+        f'error_description="a signature needs a sign-in of its own ({exc.shortfall})", '
+        'max_age="0"'
+    )
+    return JSONResponse(
+        status_code=_ORCHESTRATION_STATUS[FreshSignInRequired],
+        content={"detail": str(exc), "error": "insufficient_user_authentication",
+                 "shortfall": exc.shortfall},
+        headers={"WWW-Authenticate": challenge},
     )
 
 

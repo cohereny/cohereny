@@ -26,6 +26,7 @@ from api.main import _KERNEL_STATUS
 from kernel.errors import (
     KernelError,
     MembershipExists,
+    MembershipNotFound,
     ParentScopeNotFound,
     ScopeNotFound,
 )
@@ -160,6 +161,7 @@ class TestTheCodesAreUnchanged:
         (ScopeNotFound("s"), 404),
         (ParentScopeNotFound("p"), 404),
         (MembershipExists("a"), 409),
+        (MembershipNotFound("a"), 404),
     ])
     def test_mapping(self, exc, expected):
         assert _KERNEL_STATUS[type(exc)] == expected

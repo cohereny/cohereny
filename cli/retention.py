@@ -46,12 +46,19 @@ async def purge(dsn: str, *, dry_run: bool) -> dict[str, int]:
         try:
             periods = await retention.current_periods(conn)
             counts: dict[str, int] = {}
-            counts.update(await orchestration.purge_runs(conn, periods))
-            counts.update(await orchestration.purge_direct_samples(conn, periods))
+            affected: dict[str, list] = {}
+            # The orchestration context names the runs and drawn calls it
+            # touched; the entry carries them (CHY-285). Pilot runs and
+            # feedback keep their counts only: the pilots are deprecated and
+            # go with CHY-172, and a feedback row is not a run anyone exports.
+            for result in (await orchestration.purge_runs(conn, periods),
+                           await orchestration.purge_direct_samples(conn, periods)):
+                counts.update(result.counts)
+                affected.update(result.affected)
             counts.update(await pilots.purge_runs(conn, periods))
             counts.update(await learning.purge_feedback(
                 conn, periods, await orchestration.workflow_scopes(conn)))
-            await retention.record_purge(conn, counts, periods)
+            await retention.record_purge(conn, counts, periods, affected=affected)
         except BaseException:
             await transaction.rollback()
             raise

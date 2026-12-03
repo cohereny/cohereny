@@ -4,11 +4,11 @@
 
 **SHAPE · ADAPT · LEARN · REPEAT**
 
-## Version 4.44
+## Version 4.45
 
 > **Projekt:** cohereny.com
 > **Status:** Pre-Release (vor 1.0)
-> **Datum:** 2026-11-10
+> **Datum:** 2026-12-02
 > **Autor:** Thomas Roth
 > **Lizenz:** AGPLv3 + Commercial License
 
@@ -21,6 +21,9 @@
 >
 > **Ziel und Stand:** Cohereny ist ein Pre-Release. Das Whitepaper beschreibt das Ziel 1.0; was
 > heute fehlt, trägt den Meilenstein, der es bringt (→ M5 … M8, Übersicht in §10).
+
+**Änderungen v4.44 → v4.45 (2026-12-02) — CHY-358, CHY-290: Hash-Kette über das Audit-Log:**
+- **§4 (Audit-Log):** Der Satz „keine Hash-Kette würde eine Änderung mit ihnen zeigen“ gilt nicht mehr. Seit Migration 055 zeigt eine Hash-Kette eine Änderung durch die Eigentümerin der Tabellen oder einen Superuser, geprüft gegen einen Kopf außerhalb der Datenbank (arc42 ADR-051).
 
 **Änderungen v4.43 → v4.44 (2026-11-10) — CHY-118: Art. 50(2) KI-VO bewertet:**
 - **Kennzeichnung KI-erzeugter Ausgaben ist kein Bau-Punkt mehr.** Für freien Text verlangt der Verhaltenskodex der Kommission (10.06.2026) ein Wasserzeichen ab 200 Tokens, und es darf im Modell liegen. Cohereny erzeugt keinen Inhalt und reicht die Ausgabe durch, ohne die Kennzeichnung zu entfernen; wer ein Modell ohne Wasserzeichen anbindet und das System unter eigenem Namen betreibt, trägt die Pflicht (entschieden 10.11.2026). Die Übergangsfrist bis 02.12.2026 (Art. 111(4)) gilt nur für Systeme, die vor dem 02.08.2026 in Verkehr waren, nicht für Cohereny. Begründung in `compliance/eu-ai-act.md`; Anhang A, §10 und die Lückentabelle nachgezogen.
@@ -1124,7 +1127,7 @@ audit_log
   created_at   clock_timestamp() — Reihenfolge auch innerhalb einer Transaktion
 ```
 
-Das Log nimmt nur Einfügungen an: Trigger lehnen `UPDATE`, `DELETE` und `TRUNCATE` ab (Migration 011). Das schützt gegen Fehler der Anwendung und gegen ihre Datenbankrolle, die keine Tabelle besitzt und keinen Trigger abschalten darf (CHY-85). Gegen die Zugangsdaten der Eigentümerin schützt es nicht, und keine Hash-Kette würde eine Änderung mit ihnen zeigen (SECURITY.md).
+Das Log nimmt nur Einfügungen an: Trigger lehnen `UPDATE`, `DELETE` und `TRUNCATE` ab (Migration 011). Das schützt gegen Fehler der Anwendung und gegen ihre Datenbankrolle, die keine Tabelle besitzt und keinen Trigger abschalten darf (CHY-85). Gegen die Zugangsdaten der Eigentümerin schützt es nicht. Eine Änderung mit ihnen zeigt seit CHY-290 eine Hash-Kette über jeden Eintrag, geprüft mit `cc verify` gegen einen Kopf, der außerhalb der Datenbank aufbewahrt wird; verhindern kann sie sie nicht (arc42 ADR-051, SECURITY.md).
 
 ---
 

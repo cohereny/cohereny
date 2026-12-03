@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cohereny-api"
-version = "0.2.1"
+version = "0.3.0"
 description = "Cohereny — Context-aware LLM Middleware (FastAPI)"
 # Also the supplier in the SBOM (scripts/sbom_supplier.py, CHY-22).
 authors = [{ name = "Thomas Roth" }]
@@ -115,6 +115,9 @@ ignore = [
 # The publish branch runs it in a bare Python image, so the GitHub call is
 # urllib's urlopen; the URL is the fixed https API base, never user input.
 "scripts/changelog.py" = ["S310"]
+# `git ls-files` from PATH with fixed arguments — the ruler of every count here
+# (CONVENTIONS §12); nothing from a file or the command line reaches the call.
+"scripts/requirements.py" = ["S603"]
 # N818 wants every exception to end in "Error". The zone-3 and zone-2 error
 # modules end the *base* class that way — KernelError, PilotError,
 # RepositoryError — and that is the name a caller catches. The leaves are named
@@ -164,9 +167,20 @@ testpaths = ["tests"]
 # directory names on ext4. A new anyio release renamed its directory, the
 # order flipped, and every integration test ran on a different loop than its
 # `pool` fixture. Nothing in this repository had changed.
-addopts = "-m 'not integration' -p no:anyio"
+#
+# `--strict-markers`: an unregistered marker is an error, not a warning (CHY-294).
+# A test marked `@pytest.mark.reqs("REQ-GATE-001")` -- one letter off -- would
+# otherwise run green with a warning nobody reads, and the requirement it was
+# meant to prove would stand without evidence. The suite uses three markers,
+# all registered or built in, so the switch costs nothing today.
+addopts = "-m 'not integration' -p no:anyio --strict-markers"
 markers = [
     "integration: needs a real PostgreSQL (DATABASE_URL), run by the integration job",
+    # Evidence for a requirement in requirements/ (CHY-294): the test fails when
+    # the requirement is removed. Read from the syntax tree by
+    # scripts/requirements.py -- a decorator on a function or class, or
+    # pytestmark at module level; nothing else is seen.
+    "req(*ids): evidence for the requirement(s) REQ-... in requirements/, read by scripts/requirements.py",
 ]
 
 

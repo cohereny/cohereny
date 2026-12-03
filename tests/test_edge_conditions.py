@@ -117,6 +117,32 @@ class TestMissingFields:
         the runner. It is a comparison that does not hold."""
         assert _holds({"field": "risk_level", "op": "gt", "value": 5}) is False
 
+    @pytest.mark.req("REQ-RUN-002")
+    def test_in_against_a_string_with_a_number_does_not_raise(self):
+        """R2-04 (CHY-327): the author wrote a string where a list was meant.
+        `7 in "low,medium"` raises in Python; until CHY-327 only the four
+        orderings were wrapped, and this reached the runner as a TypeError."""
+        assert _holds({"field": "score", "op": "in", "value": "low,medium"}) is False
+
+    @pytest.mark.req("REQ-RUN-002")
+    def test_contains_on_a_string_with_a_number_does_not_raise(self):
+        """The mirror image: `3 in "high"`."""
+        assert _holds({"field": "risk_level", "op": "contains", "value": 3}) is False
+
+    @pytest.mark.req("REQ-RUN-002")
+    @pytest.mark.parametrize("op", [op for op in OPERATORS if op != "exists"])
+    def test_no_operator_raises_on_any_pair_of_json_values(self, op):
+        """The promise of `_ordered`'s docstring, for every operator and not only
+        the one somebody thought of: whatever two JSON values meet, a guard
+        answers yes or no. A table of shapes rather than one example, because the
+        bug this replaces was exactly one operator nobody had tried."""
+        values = ["high", 7, 2.5, None, True, ["pep"], {"a": 1}, [{"a": 1}]]
+        for actual in values:
+            for expected in values:
+                data = {"x": actual}
+                assert evaluate({"field": "x", "op": op, "value": expected}, data) in (
+                    True, False)
+
 
 # ── nesting ───────────────────────────────────────────────────────────────────
 

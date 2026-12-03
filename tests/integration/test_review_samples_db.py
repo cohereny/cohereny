@@ -53,9 +53,11 @@ async def _classify(owner_pool, scope: UUID, data_class: str) -> None:
 async def _workflow(pool, scope: UUID, *, rate: float = 1.0, risk_class: str = "minimal",
                     status: str = "active") -> UUID:
     """draft → check (sample): one model call, then a gate that does not wait."""
+    # Built as a draft and released afterwards: since 052 the database refuses
+    # a node on a released workflow, also from a fixture.
     workflow = await pool.fetchval(
-        "INSERT INTO workflow_definitions (scope_id, name, status, risk_class) "
-        "VALUES ($1, 'it', $2, $3) RETURNING id", scope, status, risk_class)
+        "INSERT INTO workflow_definitions (scope_id, name, risk_class) "
+        "VALUES ($1, 'it', $2) RETURNING id", scope, risk_class)
     draft = await pool.fetchval(
         "INSERT INTO workflow_nodes (workflow_id, node_ref, node_type, task_type, "
         "input_mapping) VALUES ($1, 'draft', 'llm_call', 'draft_reply', $2::text::jsonb) "
@@ -67,6 +69,7 @@ async def _workflow(pool, scope: UUID, *, rate: float = 1.0, risk_class: str = "
     await pool.execute(
         "INSERT INTO workflow_connections (workflow_id, source_node_id, target_node_id) "
         "VALUES ($1, $2, $3)", workflow, draft, check)
+    await pool.execute("UPDATE workflow_definitions SET status = $2 WHERE id = $1", workflow, status)
     return workflow
 
 
@@ -93,9 +96,11 @@ async def drawn(pool, system_pool, owner_pool, scope, echo, people):  # noqa: F8
 
 
 async def _judge(pool, system_pool, who, execution_id: UUID, verdict="objected", reason=None):
-    return await orchestration.judge_sample(
+    # The sample, as these tests read it; who gave the verdict in relation to
+    # the result (`self_approved`, CHY-275) is tests/integration/test_who_decides_db.py.
+    return (await orchestration.judge_sample(
         pool, who, execution_id, ReviewSampleVerdict(verdict=verdict, reason=reason),
-        placeholders=_engine(pool, system_pool).placeholders)
+        placeholders=_engine(pool, system_pool).placeholders)).sample
 
 
 # ── passing the gate ──────────────────────────────────────────────────────────
@@ -191,7 +196,12 @@ async def test_a_verdict_once_from_reviewer_up_audited(pool, system_pool, people
     row = await system_pool.fetchrow(
         "SELECT actor_id, payload::text AS payload FROM audit_log "
         "WHERE action = 'workflow.sample_reviewed' AND target_ref = $1", f"workflow_run:{run_id}")
-    assert json.loads(row["payload"]) == {"node_ref": "check", "verdict": "objected"}
+    # CHY-283: the entry says whether a reason came with the verdict, and
+    # names the sample whose row holds it — never the reason. The reviewer is
+    # not the starter: no self-approval (CHY-275).
+    assert json.loads(row["payload"]) == {"node_ref": "check", "verdict": "objected",
+                                          "sample_id": str(execution_id),
+                                          "reason_given": False, "self_approved": False}
 
 
 async def test_the_reason_is_stored_with_placeholders(

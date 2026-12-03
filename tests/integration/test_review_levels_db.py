@@ -54,12 +54,15 @@ async def _classify(owner_pool, scope: UUID, data_class: str) -> None:
 async def _gate_workflow(pool, scope: UUID, *, role: str | None = "approver",
                          risk_class: str | None = None, status: str = "active") -> UUID:
     """One gate, the entry: the smallest workflow a level can be read on."""
+    # Built as a draft and released afterwards: since 052 the database refuses
+    # a node on a released workflow, also from a fixture.
     workflow = await pool.fetchval(
-        "INSERT INTO workflow_definitions (scope_id, name, status, risk_class) "
-        "VALUES ($1, 'it', $2, $3) RETURNING id", scope, status, risk_class)
+        "INSERT INTO workflow_definitions (scope_id, name, risk_class) "
+        "VALUES ($1, 'it', $2) RETURNING id", scope, risk_class)
     await pool.execute(
         "INSERT INTO workflow_nodes (workflow_id, node_ref, node_type, review_role) "
         "VALUES ($1, 'approve', 'human_review', $2)", workflow, role)
+    await pool.execute("UPDATE workflow_definitions SET status = $2 WHERE id = $1", workflow, status)
     return workflow
 
 
@@ -109,6 +112,7 @@ async def _rules(pool, workflow: UUID) -> dict[str, str | None]:
     return {v.rule: v.node_ref for v in out.violations}
 
 
+@pytest.mark.req("REQ-GATE-004")
 async def test_activation_refuses_one_approver_in_an_unclassified_scope(pool, scope):
     workflow = await _gate_workflow(pool, scope, risk_class="minimal", status="draft")
     assert (await _rules(pool, workflow)).get("review_below_minimum") == "approve"
@@ -121,6 +125,7 @@ async def test_classified_low_one_approver_passes(pool, owner_pool, scope):
     assert "review_below_minimum" not in await _rules(pool, workflow)
 
 
+@pytest.mark.req("REQ-GATE-004")
 async def test_a_workflow_nobody_classified_is_refused_in_a_low_scope_too(
         pool, owner_pool, scope):
     await _classify(owner_pool, scope, "internal")
@@ -130,6 +135,7 @@ async def test_a_workflow_nobody_classified_is_refused_in_a_low_scope_too(
 
 # ── at run time ───────────────────────────────────────────────────────────────
 
+@pytest.mark.req("REQ-GATE-004")
 async def test_a_scope_classified_stricter_after_the_release_asks_for_more(
         pool, system_pool, owner_pool, scope, people):  # noqa: F811
     """Released with one approver in an internal scope; then the scope is
@@ -172,12 +178,14 @@ async def test_not_after_a_timeout(pool, system_pool, owner_pool, order):  # noq
     """The same committee, reached because nobody voted in time: nobody looked
     before it, so it would need four eyes — which one area cannot give. Not
     decided; activation refuses this definition in the first place."""
-    run_id = await _run(pool, system_pool, order.scope)
-    workflow = await system_pool.fetchval(
-        "SELECT workflow_id FROM workflow_runs WHERE id = $1", run_id)
+    # The time limit goes onto the gate while the workflow is a draft: since 052
+    # the database refuses a changed node on a released one (CHY-291).
+    workflow = await _workflow(pool, order.scope, status="draft")
     await owner_pool.execute(
         "UPDATE workflow_nodes SET review_timeout = $2, on_timeout = 'escalate' "
         "WHERE workflow_id = $1 AND node_ref = 'votum'", workflow, timedelta(days=1))
+    await pool.execute("UPDATE workflow_definitions SET status = 'active' WHERE id = $1", workflow)
+    run_id = await _run(pool, system_pool, order.scope, workflow=workflow)
     await owner_pool.execute(
         "UPDATE node_executions SET started_at = now() - interval '2 days' "
         "WHERE run_id = $1 AND status = 'running'", run_id)
@@ -200,11 +208,12 @@ async def test_a_gate_with_areas_below_a_new_minimum_is_not_decided(
     so it waits for a stricter release, or a stop, or its expiry."""
     await _classify(owner_pool, order.scope, "internal")
     workflow = await pool.fetchval(
-        "INSERT INTO workflow_definitions (scope_id, name, status, risk_class) "
-        "VALUES ($1, 'it', 'active', 'limited') RETURNING id", order.scope)
+        "INSERT INTO workflow_definitions (scope_id, name, risk_class) "
+        "VALUES ($1, 'it', 'limited') RETURNING id", order.scope)
     await pool.execute(
         "INSERT INTO workflow_nodes (workflow_id, node_ref, node_type, review_areas) "
         "VALUES ($1, 'kommission', 'human_review', $2)", workflow, ["kreditkommission"])
+    await pool.execute("UPDATE workflow_definitions SET status = 'active' WHERE id = $1", workflow)
     await _classify(owner_pool, order.scope, "critical")
     run_id = await _start(pool, system_pool, workflow)
 

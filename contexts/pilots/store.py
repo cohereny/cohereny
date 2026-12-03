@@ -176,8 +176,15 @@ async def record_oversight(conn, run_id: UUID, *, decision: str, decided_by: UUI
 
 
 async def mark_failed(conn, run_id: UUID, message: str) -> None:
+    """End a run nothing will finish as `failed`.
+
+    `oversight_pending` goes with it (CHY-326): a run marked failed at its gate
+    has no gate left, and a flag still saying so would list it as waiting for
+    a decision. No decision is written — nobody made one.
+    """
     await conn.execute(
-        "UPDATE pilot_runs SET status='failed', completed_at=$1, error_message=$2 WHERE id=$3",
+        "UPDATE pilot_runs SET status='failed', completed_at=$1, error_message=$2, "
+        "oversight_pending=FALSE WHERE id=$3",
         datetime.now(UTC), message, run_id,
     )
 

@@ -37,6 +37,7 @@ from fastapi.routing import iter_route_contexts
 from api.deps import CurrentUser, require_auth
 from api.main import app
 from api.v1.router import SURFACE_PATHS
+from kernel import gxp_mode
 from kernel.surfaces import AUDIENCES
 from core.db import get_pool, get_system_pool
 from core.redis import get_redis
@@ -332,6 +333,27 @@ def pool():
 @pytest.fixture
 def redis():
     return make_redis()
+
+
+@pytest.fixture(autouse=True)
+def scopes_outside_gxp_mode(monkeypatch):
+    """Every unit test starts in a scope that is not in GxP mode (CHY-283).
+
+    The doubles of this directory know no scope tree. `gxp_mode_of` refuses a
+    scope without a chain as unknown, on purpose — so each decision that asks
+    "is this scope in GxP mode?" would fail in every double before reaching
+    what the test is about. The answer is given here, once, as "no"; a test of
+    the mode replaces it (`monkeypatch.setattr(gxp_mode, "gxp_mode_of", ...)`).
+
+    No cover for the question itself: that `gxp_mode_of` reads the chain, and
+    that the callers ask it, is shown against PostgreSQL —
+    tests/integration/conftest.py overrides this fixture with one that leaves
+    the function alone.
+    """
+    async def not_in_gxp_mode(_conn, _scope_id):
+        return False
+
+    monkeypatch.setattr(gxp_mode, "gxp_mode_of", not_in_gxp_mode)
 
 
 @pytest.fixture(autouse=True)

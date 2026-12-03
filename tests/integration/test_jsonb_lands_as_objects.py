@@ -78,9 +78,10 @@ async def test_an_edge_condition_is_an_object(pool, workflow):
     ) == "object"
 
 
+@pytest.mark.usefixtures("it_probe_action")
 async def test_an_audit_payload_is_an_object(pool):
     actor = await resolve_actor(pool, _caller("admin"))
-    entry = await write_audit(pool, action="it.payload", actor_id=actor.id,
+    entry = await write_audit(pool, action="it.probe", actor_id=actor.id,
                               target=target_ref("it", uuid4()), payload={"k": "v"})
     assert await _type(
         pool, "SELECT jsonb_typeof(payload) FROM audit_log WHERE id = $1", entry

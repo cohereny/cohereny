@@ -14,7 +14,9 @@ The flow:
   4. RS256 signature is validated against the matching public key (kid matching)
   5. In the same decode: the audience against the surfaces' audiences (ADR-031),
      the issuer, expiry and not-before; exp, iss, aud and sub must be present
-  6. On success: CurrentUser built from JWT claims
+  6. On success: CurrentUser built from JWT claims — among them the last
+     sign-in (auth_time, amr, acr), which only a signature in GxP mode reads
+     (CHY-280)
 
 JWKS caching: prevents an HTTP request to the identity provider on every API call.
 Double-checked locking (asyncio.Lock) prevents parallel fetches on the first
@@ -38,6 +40,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import httpx
 import jwt
@@ -64,6 +67,8 @@ class CurrentUser:
     username: preferred_username from JWT, falls back to sub if not present
     groups:   group memberships from JWT, or None when the token carried no
               groups claim at all
+    full_name: the `name` claim, or None — read for a signature in GxP mode
+              only (CHY-281)
 
     Why groups is Optional and not simply an empty list:
       "the IdP does not send groups" and "this person is in no group" are
@@ -83,6 +88,18 @@ class CurrentUser:
     #: sets it, so a caller without one was built somewhere else, and "no
     #: audience" must never read as "any audience" (CHY-192).
     audience: str | None = None
+    #: The `name` claim: the person's full name, as a signature in GxP mode
+    #: shows it (21 CFR 11.50, CHY-281). None when the token has none — a
+    #: signature then is refused, never filled in with the username.
+    full_name: str | None = None
+    #: The last sign-in at the identity provider, from `auth_time`, `amr` and
+    #: `acr` (CHY-280). Read only where a signature in GxP mode asks whether
+    #: the person signed in for it (kernel.identity.sign_in_of); everywhere
+    #: else a token is as good as its expiry. None when the claim is missing
+    #: or not of its type — a signature then is refused, never assumed fresh.
+    authenticated_at: datetime | None = None
+    authentication_methods: list[str] | None = None
+    authentication_context: str | None = None
 
 
 #: issuer URL → (document, fetched_at). Keyed by issuer since INFRA-92: each
@@ -298,4 +315,33 @@ async def require_auth(
         username=claims.get("preferred_username", claims["sub"]),
         # No default: a missing claim must stay None. See CurrentUser.
         groups=claims.get("groups"),
+        # As sent; kernel.identity.full_name_of decides what counts as a name.
+        full_name=claims.get("name") if isinstance(claims.get("name"), str) else None,
+        authenticated_at=_auth_time(claims.get("auth_time")),
+        authentication_methods=_methods(claims.get("amr")),
+        authentication_context=claims.get("acr") if isinstance(claims.get("acr"), str) else None,
     )
+
+
+def _auth_time(value: object) -> datetime | None:
+    """`auth_time` as an aware datetime, or None for anything that is no time.
+
+    A JSON number of seconds since the epoch (OpenID Connect Core §2). A bool
+    is a number to Python and no time to anyone; a value outside what a
+    datetime holds is no time either. Neither makes the token invalid: it is
+    valid for everything a sign-in time is not asked for, and where it is
+    asked for, None is refused (CHY-280).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return datetime.fromtimestamp(value, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _methods(value: object) -> list[str] | None:
+    """`amr` as a list of strings, or None when it is missing or anything else."""
+    if isinstance(value, list) and all(isinstance(m, str) for m in value):
+        return list(value)
+    return None

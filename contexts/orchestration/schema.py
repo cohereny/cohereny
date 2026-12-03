@@ -33,10 +33,11 @@ Dependencies:
   - pydantic (validation and serialization)
 """
 from __future__ import annotations
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, WithJsonSchema, field_validator
 from contexts.orchestration.output_schema import schema_problem
 from kernel.redaction import identifiers_from
 from kernel.schema import (
@@ -46,6 +47,7 @@ from kernel.schema import (
     RiskClass,
     share_as_stored,
 )
+from kernel.signatures import ContentState, SignatureMeaning
 
 NodeType = Literal[
     "context_compose", "llm_call", "tool_call",
@@ -64,6 +66,34 @@ NodeType = Literal[
 ]
 JoinPolicy = Literal["wait_all", "wait_any", "first_wins"]
 ExecutionMode = Literal["sequential", "parallel"]
+
+
+def iso_days(value: timedelta) -> str:
+    """A time span as a duration in days and whole seconds: "P5202D", "P1DT30S", "PT0S".
+
+    Pydantic writes 365 days and more as years plus days ("P14Y92D"). RFC 3339,
+    appendix A, which the contract's `format: duration` refers to, allows only
+    months after years, and a year is not 365 days either. Days and seconds say
+    exactly how long the span is (CHY-354, found by the contract fuzz). The
+    grammar has no fractions: a span stored with some, from before the input
+    refused them, is written to the nearest second rather than failing the read.
+    """
+    seconds = round(value.total_seconds())
+    sign = "-" if seconds < 0 else ""
+    days, rest = divmod(abs(seconds), 86400)
+    text = f"{sign}P{days}D" if days else f"{sign}P"
+    if rest or not days:
+        text += f"T{rest}S"
+    return text
+
+
+#: A `timedelta` that the API writes as `iso_days` and the contract still calls
+#: `format: duration`; in Python it stays a timedelta.
+IsoDays = Annotated[
+    timedelta,
+    PlainSerializer(iso_days, return_type=str, when_used="json"),
+    WithJsonSchema({"type": "string", "format": "duration"}),
+]
 
 # `deprecated`, not `archived` (CHY-95 finding B3, unified here per migration
 # 018). context_blocks called retirement `deprecated` and this table called it
@@ -186,12 +216,14 @@ class WorkflowNode(BaseModel):
     output_mapping: dict[str, Any] = {}
     # human_review (migration 018)
     review_role: ReviewRole | None = None
-    review_timeout: timedelta | None = None
+    review_timeout: IsoDays | None = None
     on_timeout: ReviewTimeout | None = None
     # human_review (migration 043): the areas that each cast one vote (CHY-180).
     review_areas: list[str] | None = None
     # human_review with review_role sample (migration 045): the share drawn.
     review_sample_rate: float | None = None
+    # human_review (migration 053): what a signed decision here states (E6).
+    signature_meaning: SignatureMeaning | None = None
 
 
 #: A guard is **structured**, not an expression, and it has been since CHY-130:
@@ -234,17 +266,26 @@ class WorkflowConnection(BaseModel):
 class WorkflowDefinition(BaseModel):
     """Complete workflow definition including all nodes and edges.
 
-    Versioned like ContextBlocks: changes produce new versions.
-    Status lifecycle: draft → active → archived.
+    Versioned like ContextBlocks: a released version changes by a new version,
+    made from it with `POST /{id}/versions` (CHY-291). The versions of one
+    workflow share `lineage_id`; `id` names one version.
+    Status lifecycle: draft → active → deprecated.
     scope_id: the scope determines which context is available for this workflow.
     """
 
     id: UUID
+    lineage_id: UUID = Field(
+        description="The workflow across its versions: every version of one workflow "
+                    "carries the same lineage_id. Equal to id for a version 1.")
     scope_id: UUID
     name: str
     description: str | None = None
     version: int
-    superseded_by_version: int | None = None
+    superseded_by_version: int | None = Field(
+        default=None,
+        description="Set when this active version was retired by the successor it names "
+                    "(E9). None on a draft, on the active version and on a version retired "
+                    "without a successor.")
     status: WorkflowStatus
     risk_classification: dict[str, Any] = Field(
         default={}, json_schema_extra={"deprecated": True},
@@ -325,8 +366,12 @@ _MOVED_OUT_OF_CONFIG: dict[str, str] = {
 }
 
 
-class NodeCreate(BaseModel):
-    node_ref: str = Field(min_length=1, pattern=r"^[a-z][a-z0-9_]*$")
+class NodeFields(BaseModel):
+    """Everything about a node but its ref: what `POST /nodes` creates it with
+    and `PUT /nodes/{id}` replaces (CHY-291). The ref is identity — edges,
+    traces and the comparison of two versions name a node by it — and is set
+    once, on creation."""
+
     node_type: NodeType
     name: str | None = None
     description: str | None = None
@@ -386,7 +431,7 @@ class NodeCreate(BaseModel):
     input_mapping: dict[str, Any] = {}
     output_mapping: dict[str, Any] = {}
     review_role: ReviewRole | None = None
-    review_timeout: timedelta | None = None
+    review_timeout: IsoDays | None = None
     on_timeout: ReviewTimeout | None = Field(
         default=None,
         description="reject or escalate. Never approve — a gate that approves "
@@ -408,6 +453,15 @@ class NodeCreate(BaseModel):
                     "0.001 to 1 with at most three decimal places. The run does not "
                     "wait at a sample gate (ADR-050).",
     )
+    signature_meaning: SignatureMeaning | None = Field(
+        default=None,
+        description="Only for human_review: what a decision at this gate states "
+                    "when it is signed — review, approval or responsibility "
+                    "(21 CFR 11.50). Fixed here, for every person deciding at "
+                    "the gate, and copied into each signature. Required in GxP "
+                    "mode: a gate without it is refused at activation and at the "
+                    "decision (CHY-281).",
+    )
 
     @field_validator("review_sample_rate")
     @classmethod
@@ -415,6 +469,17 @@ class NodeCreate(BaseModel):
         """Refused rather than rounded (CHY-276): the column keeps three places,
         and 0.0505 was stored as 0.051 without a word."""
         return share_as_stored(rate)
+
+    @field_validator("review_timeout")
+    @classmethod
+    def _positive_whole_seconds(cls, timeout: timedelta | None) -> timedelta | None:
+        """Refused rather than rounded (CHY-354): a gate waits a positive span in
+        whole seconds. The contract's `duration` (RFC 3339) has neither a sign nor
+        fractions, so a span with either could not be written back as given."""
+        if timeout is not None and (timeout <= timedelta(0) or timeout.microseconds):
+            msg = "review_timeout must be a positive span in whole seconds"
+            raise ValueError(msg)
+        return timeout
 
     @field_validator("review_areas")
     @classmethod
@@ -462,6 +527,20 @@ class NodeCreate(BaseModel):
         return schema
 
 
+class NodeCreate(NodeFields):
+    node_ref: str = Field(min_length=1, pattern=r"^[a-z][a-z0-9_]*$")
+
+
+class NodeUpdate(NodeFields):
+    """The whole node as it should be from now on, ref excepted (CHY-291).
+
+    A replacement, not a patch: a field left out is set back to its default.
+    A patch would have to distinguish "not sent" from "set to null" for twenty
+    optional fields, and the author of a draft has the current node in front
+    of them anyway (`GET /graph`).
+    """
+
+
 class ConnectionCreate(BaseModel):
     source_node_ref: str
     target_node_ref: str
@@ -489,6 +568,76 @@ class WorkflowListOut(BaseModel):
     total: int
 
 
+# ── versions of a workflow (CHY-291) ──────────────────────────────────────────
+
+class WorkflowVersionCreate(BaseModel):
+    """Why a new version is made. Kept in the audit entry only; optional
+    outside GxP mode, required in it (CHY-283)."""
+
+    reason: str | None = Field(
+        default=None, max_length=2000,
+        description="Why this version is made — what is to change. Required where the "
+                    "workflow's scope is in GxP mode (CHY-283). Goes into the audit "
+                    "entry `workflow.version_created`, not onto the version, and is kept "
+                    "with the audit log: no personal data. Refused with 422 where it "
+                    "contains what looks like an e-mail address, an IBAN, a phone number, "
+                    "a tax id, a health insurance number or a labelled date of birth; "
+                    "names are not detected, so leave them out yourself.")
+
+
+class WorkflowVersionsOut(BaseModel):
+    """Every version of one workflow, oldest first, without graphs."""
+
+    lineage_id: UUID
+    items: list[WorkflowDefinition]
+    total: int
+
+
+ChangeKind = Literal["added", "removed", "changed"]
+
+
+class NodeChangeOut(BaseModel):
+    node_ref: str
+    change: ChangeKind
+    fields: list[str] = Field(
+        default=[], description="For `changed`: the node's fields that differ.")
+
+
+class ConnectionChangeOut(BaseModel):
+    """An edge, named by the refs of its ends and its label."""
+
+    source_node_ref: str
+    target_node_ref: str
+    label: str | None = None
+    change: ChangeKind
+    fields: list[str] = Field(
+        default=[], description="For `changed`: condition, execution_mode or loop_limit.")
+
+
+class WorkflowComparisonOut(BaseModel):
+    """What differs between two versions — or two workflows — by node_ref.
+
+    Nodes and edges are matched by their refs, not their ids: a copied version
+    has new ids for everything and the same refs. `identical` is true when the
+    two canonical forms have the same digest, which is the digest the audit
+    entry `workflow.activated` carries.
+    """
+
+    workflow_id: UUID
+    other_workflow_id: UUID
+    version: int
+    other_version: int
+    same_lineage: bool
+    definition_digest: str = Field(description="SHA-256 of the canonical form of the first.")
+    other_definition_digest: str
+    identical: bool
+    definition_fields: list[str] = Field(
+        default=[], description="Fields of the definition itself that differ: name, "
+                                "description, scope_id, risk_class.")
+    nodes: list[NodeChangeOut] = []
+    connections: list[ConnectionChangeOut] = []
+
+
 class ViolationOut(BaseModel):
     rule: str = Field(description="Stable identifier — branch on this.")
     message: str = Field(description="For a person to read. Do not parse.")
@@ -500,6 +649,11 @@ class ValidationOut(BaseModel):
     workflow_id: UUID
     valid: bool
     violations: list[ViolationOut] = []
+    warnings: list[ViolationOut] = Field(
+        default=[],
+        description=("Shapes activation does not refuse but a run may fail on, e.g. "
+                     "`join_may_never_fire`: a wait_all join with a branch that may not "
+                     "be taken (CHY-325). They do not affect `valid`."))
 
 
 # ── runs (CHY-127) ────────────────────────────────────────────────────────────
@@ -562,6 +716,75 @@ class WorkflowRunOut(BaseModel):
     )
 
 
+class GateSignatureOut(BaseModel):
+    """One decision at a gate pass, and whether it stands as a signature
+    (CHY-281, CHY-282).
+
+    In GxP mode a decision is an electronic signature: it shows the signer's
+    full name, username and role as they were, the meaning fixed on the gate,
+    and the time with its zone. Every decision carries the checksum of the
+    input it was given on; `content_state` compares it with the input as it is
+    now, and `signed` is true only for a signature whose input is unchanged —
+    a changed input makes it unsigned (PI 041-1 §9.5 item 4).
+    """
+
+    actor_id: UUID
+    decision: OversightChoice
+    reason: str | None = Field(
+        default=None,
+        description="Why, with the run's placeholders; cleared with the run's "
+                    "content (ADR-046).",
+    )
+    area: str | None = Field(default=None, description="The review area voted for, at a "
+                                                         "gate with areas (CHY-180).")
+    cast_at: datetime
+    meaning: SignatureMeaning | None = Field(
+        default=None, description="What the decision states, as the gate fixed it (E6).")
+    is_electronic_signature: bool = Field(
+        description="Cast in GxP mode, as an electronic signature (21 CFR Part 11).")
+    signer_name: str | None = Field(
+        default=None, description="Full name at the time of signing; GxP mode only.")
+    signer_username: str | None = Field(
+        default=None, description="Username at the time of signing; GxP mode only.")
+    signer_role: str | None = Field(
+        default=None, description="Role at the time of signing; GxP mode only.")
+    content_sha256: str | None = Field(
+        default=None,
+        description="SHA-256 of the gate's input with placeholders when the "
+                    "decision was cast (E7). Null for decisions before it was kept.",
+    )
+    content_state: ContentState = Field(
+        description="valid: the input is the one decided on. content_changed: it "
+                    "is not. content_purged: the run's content period removed it. "
+                    "not_bound: the decision carries no checksum.",
+    )
+    signed: bool = Field(
+        description="An electronic signature whose input is unchanged. False for "
+                    "every other state: a signature of a changed input counts as "
+                    "unsigned.",
+    )
+    signing_request_id: UUID | None = Field(
+        default=None,
+        description="The signing request the signature was given under (CHY-280); "
+                    "GxP mode only.")
+    signing_requested_at: datetime | None = Field(
+        default=None,
+        description="When the signer asked to sign this decision — before signing in "
+                    "again (CHY-280); GxP mode only.")
+    authenticated_at: datetime | None = Field(
+        default=None,
+        description="The sign-in at the identity provider the signature was given "
+                    "with (auth_time): at or after signing_requested_at. GxP mode only.")
+    authentication_methods: list[str] | None = Field(
+        default=None,
+        description="How the identity provider says that sign-in was made (amr), as "
+                    "it said it; not judged by this service. GxP mode only.")
+    authentication_context: str | None = Field(
+        default=None,
+        description="The identity provider's authentication context class (acr) for "
+                    "that sign-in, as it said it. GxP mode only.")
+
+
 class NodeExecutionOut(BaseModel):
     """One pass through one node of a run, as a reader sees it (CHY-229)."""
 
@@ -575,12 +798,34 @@ class NodeExecutionOut(BaseModel):
         default=None,
         description="What the node produced: for an llm_call the model's answer "
                     "under `content`, for a context_compose the composed "
-                    "`prompt`, for a human_review the decision. Null until the "
-                    "node completes.",
+                    "`prompt`, for a human_review the decision under `decision` "
+                    "(`approved`, `rejected` with the reviewer's `reason`, "
+                    "`escalated`) — a rejection completes the gate, it does not "
+                    "fail it. Null until the node completes.",
     )
     error_message: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    input: dict[str, Any] | None = Field(
+        default=None,
+        description="Only at a human_review gate: what is decided on — the gate's "
+                    "input as the run stored it when it reached the gate, with "
+                    "placeholders. Null at other nodes and once the run's content "
+                    "is purged (CHY-282).",
+    )
+    input_sha256: str | None = Field(
+        default=None,
+        description="Only at a human_review gate: the SHA-256 of the gate's input as "
+                    "stored, with placeholders — also in the resolved view, where "
+                    "`input` shows the values. Send it as `content_sha256` with the "
+                    "decision; in GxP mode that is required (CHY-282).",
+    )
+    signatures: list[GateSignatureOut] | None = Field(
+        default=None,
+        description="Only at a human_review gate, in GET …/nodes: the decisions "
+                    "cast at this pass, oldest first (CHY-281). Null at other nodes "
+                    "and where the decisions are not read, as in the resolved view.",
+    )
 
 
 class ExhaustedLoopOut(BaseModel):
@@ -694,15 +939,17 @@ OversightChoice = Literal["approved", "rejected"]
 
 
 class RunCancelRequest(BaseModel):
-    """Stopping a run (CHY-200). The reason is optional: who stopped it, and
-    when, is recorded either way."""
+    """Stopping a run (CHY-200). The reason is optional outside GxP mode: who
+    stopped it, and when, is recorded either way."""
 
     model_config = ConfigDict(extra="forbid")
 
     reason: str | None = Field(
         default=None,
         description="Why the run is stopped. Stored in the run's error_message "
-                    "with the run's placeholders, like a reason at the gate.",
+                    "with the run's placeholders, like a reason at the gate, and "
+                    "cleared with the run's content. Required where the workflow's "
+                    "scope is in GxP mode (CHY-283).",
     )
 
 
@@ -763,7 +1010,8 @@ class ReviewSampleVerdict(BaseModel):
         description="Why. Stored with placeholders — a workflow pass's by its run's "
                     "mapping, a direct call's by its scope's rules — and cleared with "
                     "the content. An objection recalls nothing — the output is out — "
-                    "and is counted (ADR-050).",
+                    "and is counted (ADR-050). Required where the scope is in GxP mode, "
+                    "for either verdict (CHY-283).",
     )
 
 
@@ -773,11 +1021,127 @@ class OversightDecision(BaseModel):
         default=None, pattern=REVIEW_AREA_NAME,
         description="At a gate with review_areas: the area this vote is cast for. "
                     "Needed only by someone who belongs to more than one of the "
-                    "gate's areas; otherwise it is their area (CHY-180).",
+                    "gate's areas; otherwise it is their area (CHY-180). Refused "
+                    "(422) at a gate without areas (CHY-328).",
     )
     reason: str | None = Field(
         default=None,
-        description="Why. Carried into the audit entry and, on a rejection, "
-                    "into the run's error_message — it is the only artefact of "
-                    "the decision anyone downstream will see.",
+        description="Why. Kept with the vote and, on a rejection, in the run's "
+                    "error_message — with the run's placeholders, and cleared with the "
+                    "run's content. Not copied into the audit entry: that entry says "
+                    "`reason_given` and names the vote. Required where the workflow's "
+                    "scope is in GxP mode, for an approval as for a rejection (CHY-283).",
     )
+    content_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$",
+        description="The `input_sha256` of the gate as read from "
+                    "GET /v1/workflows/runs/{run_id}/nodes: the input this decision "
+                    "is given on. A different value is refused with 409. Required "
+                    "where the workflow's scope is in GxP mode, since the decision "
+                    "is then a signature of that input (CHY-282).",
+    )
+    signing_request: UUID | None = Field(
+        default=None,
+        description="Where the workflow's scope is in GxP mode, required: the `id` of "
+                    "a signing request for this decision (POST "
+                    "/v1/workflows/runs/{run_id}/signing-requests), sent with a token "
+                    "from a sign-in made after it. Without one, or with a sign-in "
+                    "from before it, the answer is 401 insufficient_user_authentication "
+                    "(CHY-280). Refused with 409 outside GxP mode.",
+    )
+
+
+class SigningRequestCreate(BaseModel):
+    """A person asks to sign one decision at the gate a run waits at (CHY-280).
+
+    In GxP mode every signature needs a sign-in of its own. This is the
+    statement it is made for: which decision, on which input. The sign-in at
+    the identity provider has to come afterwards; the decision then names the
+    request.
+    """
+
+    decision: OversightChoice
+    content_sha256: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description="The gate's `input_sha256` from GET "
+                    "/v1/workflows/runs/{run_id}/nodes: the input to be signed. A "
+                    "different value is refused with 409.",
+    )
+
+
+class SigningRequestOut(BaseModel):
+    """An open signing request, and what to ask the identity provider for (CHY-280)."""
+
+    id: UUID = Field(description="Send it as `signing_request` with the decision.")
+    run_id: UUID
+    node_ref: str = Field(description="The gate the request is for.")
+    decision: OversightChoice
+    content_sha256: str
+    meaning: SignatureMeaning = Field(
+        description="What the signature will state, as the gate fixes it (E6).")
+    requested_at: datetime = Field(
+        description="The sign-in the decision is sent with must be at or after this "
+                    "time (its auth_time).")
+    expires_at: datetime = Field(
+        description="The decision must be sent before this time.")
+    prompt: Literal["login"] = Field(
+        default="login",
+        description="Send with the authorization request: it makes the identity "
+                    "provider ask for the credentials again, also within a session.")
+    max_age: Literal[0] = Field(
+        default=0,
+        description="RFC 9470's way of saying the same. Send it as well; not every "
+                    "identity provider honours it — Authentik treats 0 as unset "
+                    "(measured 17.11.2026) — and prompt=login is what makes it ask.")
+
+
+# ── finding runs (CHY-286) ────────────────────────────────────────────────────
+
+class RunSummaryOut(BaseModel):
+    """A run as a list shows it: what ran, how it ended, who started it — no content.
+
+    Input, result and error text are read on the run itself
+    (GET /v1/workflows/runs/{id}); a list that carried them would hand out the
+    content of every run on the page to find one.
+    """
+
+    id: UUID
+    workflow_id: UUID
+    workflow_name: str
+    workflow_version: int
+    status: RunStatus
+    actor_id: UUID | None = Field(default=None, description="Who started the run.")
+    actor_name: str | None = Field(
+        default=None,
+        description='Display name of actor_id at the time of reading; "[anonym]" '
+                    "for an account erased under GDPR Art. 17.")
+    created_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    parent_run_id: UUID | None = None
+    content_purged_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class RunFilter:
+    """What the run list is narrowed by (CHY-286). Every field narrows; none
+    set lists every run the reader sees.
+
+    statuses      any of these states
+    workflow_id   runs of this workflow version
+    started_by    runs this person started
+    since, until  created_at in [since, until)
+    """
+
+    statuses: tuple[str, ...] = ()
+    workflow_id: UUID | None = None
+    started_by: UUID | None = None
+    since: datetime | None = None
+    until: datetime | None = None
+
+
+class RunListOut(BaseModel):
+    """One page of runs, newest first. For the next page pass the id of the
+    last item as `after`; a page shorter than `limit` is the last."""
+
+    items: list[RunSummaryOut]

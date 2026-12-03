@@ -224,6 +224,9 @@ class NodeNotStorable(OrchestrationError):
         "workflow_nodes_review_areas_gate":
             "review_areas belong to a human_review node: one to sixteen names "
             "of the form lower_case (CHY-180).",
+        "workflow_nodes_signature_meaning_on_gate":
+            "signature_meaning belongs to a human_review node: what a signed "
+            "decision at that gate states (CHY-281).",
     }
 
     def __init__(self, constraint: str) -> None:
@@ -326,21 +329,23 @@ class RunContentPurged(OrchestrationError):
 
 
 class RunDidNotSettle(OrchestrationError):
-    """An advance kept finding work after an implausible number of rounds.
+    """An advance still had work after the most rounds its workflow can need.
 
-    `loop_limit` already bounds a well-formed graph, so this is a bug in the
-    state machine rather than a runaway workflow — and a bug that spins is
-    worse than one that stops. Raised rather than logged: a run that never
-    settles would otherwise hold a connection and look busy forever.
+    The limit follows from the definition (`runner.round_limit`, ADR-026), so
+    reaching it is a bug in the state machine rather than a runaway workflow —
+    and a bug that spins is worse than one that stops. Raised rather than
+    logged: a run that never settles would otherwise hold a connection and look
+    busy forever. The run is ended as `failed` before this is raised
+    (CHY-327); until then it stayed at `running`.
     """
 
     def __init__(self, run_id: UUID, rounds: int) -> None:
         self.run_id = run_id
         self.rounds = rounds
         super().__init__(
-            f"Run {run_id} still had work after {rounds} rounds. loop_limit "
-            f"bounds a correct graph, so this points at the state machine and "
-            f"not at the workflow."
+            f"Run {run_id} still had work after {rounds} rounds, the most its "
+            f"workflow can need. loop_limit bounds a correct graph, so this "
+            f"points at the state machine and not at the workflow."
         )
 
 
@@ -426,7 +431,11 @@ class ReviewAreaNotAtGate(OrchestrationError):
 
     def __init__(self, area: str, areas: list[str]) -> None:
         self.area = area
-        super().__init__(f"This gate asks for {areas}, not for {area!r}.")
+        super().__init__(
+            f"This gate asks for {areas}, not for {area!r}." if areas else
+            # A gate without areas (CHY-328): the vote counts without one.
+            f"This gate asks for no review area; leave out area ({area!r})."
+        )
 
 
 class ReviewAreaAmbiguous(OrchestrationError):
@@ -488,6 +497,120 @@ class ServiceAccountMayNotDecide(OrchestrationError):
         super().__init__(
             "A technical account (group chy-service-accounts) cannot decide at a gate "
             "or judge a sample. A person has to."
+        )
+
+
+class AdminMayNotDecide(OrchestrationError):
+    """An `admin` tried to decide at a gate or judge a sample in GxP mode (CHY-284).
+
+    Whoever administers the installation can grant roles and memberships and
+    reads every run; reviewing its results as well would put both ends of the
+    control in one hand (PIC/S PI 041-1 §9.5 item 1). Decided by Thomas,
+    12.11.2026: never, whatever reviewer group the account also holds — the
+    groups collapse to the highest role, so there is no "also a reviewer" to
+    ask about. A scope whose only reviewer is an admin has nobody at its gates
+    in GxP mode, and that is meant: the operator names reviewers.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This scope is in GxP mode: an admin does not decide at a gate or judge a "
+            "sample there. Administration and review are kept apart; a person with the "
+            "role reviewer or architect has to decide."
+        )
+
+
+class StarterMayNotDecide(OrchestrationError):
+    """Whoever started a run tried to decide on its result in GxP mode (CHY-275, E4).
+
+    At the run's gate, on a drawn pass of it, or on a direct call they made
+    themselves. A review by the originator is not a review. For a sub-workflow
+    the starter of every run above it counts. Outside GxP mode the same
+    decision is accepted and marked `self_approved` instead.
+
+    Every decision, a rejection included: it is a vote at the gate like any
+    other, and whoever wants their own run stopped cancels it.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This scope is in GxP mode: whoever started a run — or made the direct "
+            "call — does not decide on its result. Another person has to. To stop "
+            "your own run, cancel it."
+        )
+
+
+class StarterNotEstablished(OrchestrationError):
+    """In GxP mode, who started the run cannot be read in full (CHY-275, E4).
+
+    A run above this one is not visible to the person deciding, or a run on
+    the way up names no starter. They may well not have started any of them —
+    but the rule is that the starter does not decide, and a rule that cannot be
+    checked is refused rather than assumed to hold. Somebody who sees the whole
+    line — a member of a scope above both workflows — can decide.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This scope is in GxP mode, and who started this run cannot be established "
+            "from what you may see: a run above it is outside your scopes or names no "
+            "starter. Somebody who sees the whole line of runs has to decide."
+        )
+
+
+# ── releasing a workflow version in GxP mode (CHY-338) ───────────────────────
+
+class AuthorMayNotRelease(OrchestrationError):
+    """In GxP mode, whoever wrote a workflow version tried to activate it (CHY-338).
+
+    Releasing a change is the point of change control at which a second person
+    decides (EU GMP Annex 11 §10; decided by Thomas, 12.11.2026). "Wrote" is
+    created the version — the first one or a copy — or changed its graph while
+    it was a draft. Outside GxP mode the same activation is accepted and marked
+    `self_approved` in `workflow.activated`.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This scope is in GxP mode: whoever created a workflow version or changed "
+            "its graph does not activate it. A person with the role reviewer or "
+            "architect who did neither has to."
+        )
+
+
+class AdminMayNotRelease(OrchestrationError):
+    """In GxP mode, an `admin` tried to activate a workflow version (CHY-338).
+
+    The reading of CHY-284 (decided by Thomas, 12.11.2026) applied to the other
+    decision about content a scope has: whoever administers the installation
+    does not also release what runs in it (PIC/S PI 041-1 §9.5 item 1). The
+    admin may still retire a version — that releases nothing.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This scope is in GxP mode: an admin does not activate a workflow version "
+            "there. Administration and release are kept apart; a person with the role "
+            "reviewer or architect has to activate it."
+        )
+
+
+class AuthorsNotEstablished(OrchestrationError):
+    """In GxP mode, who wrote a workflow version cannot be read (CHY-338).
+
+    The version names no creator and the audit log has no entry for its
+    creation — a row written past the API. The person activating may well not
+    have written it, but the rule is that the author does not release, and a
+    rule that cannot be checked is refused rather than assumed to hold (as
+    `StarterNotEstablished` at the gate). A new version made from it through
+    the API has a creator, and can be released by somebody else.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This scope is in GxP mode, and who created this workflow version cannot "
+            "be established: it names no creator and the audit log has no entry for "
+            "its creation. Make a new version of it, and have somebody else activate that."
         )
 
 
@@ -735,3 +858,214 @@ class MalformedCondition(OrchestrationError):
     @classmethod
     def bad_field(cls) -> MalformedCondition:
         return cls("field is a non-empty string")
+
+
+# ── versions of a workflow (CHY-291) ──────────────────────────────────────────
+
+class WorkflowVersionSourceIsDraft(OrchestrationError):
+    """A new version was asked for from a draft.
+
+    A draft is the version that can be edited; copying it would make two of the
+    same thing, and the one-draft-per-line index refuses the copy anyway. The
+    message says what to do instead, which a unique-violation would not.
+    """
+
+    def __init__(self, version: int) -> None:
+        self.version = version
+        super().__init__(
+            f"Version {version} is a draft and can be edited as it is. A new "
+            f"version is made from a released (active or deprecated) one."
+        )
+
+
+class WorkflowVersionInProgress(OrchestrationError):
+    """The line already has a draft; one change at a time per workflow.
+
+    Two drafts would be numbered at creation and could be released in the other
+    order, and `superseded_by_version` could then point downwards. Change
+    control means one change in progress: finish the draft, or retire it.
+    """
+
+    def __init__(self, version: int, workflow_id: UUID) -> None:
+        self.version = version
+        self.workflow_id = workflow_id
+        super().__init__(
+            f"This workflow already has a draft, version {version} "
+            f"({workflow_id}). Activate or retire it before starting another."
+        )
+
+
+class WorkflowVersionRetired(OrchestrationError):
+    """A deprecated version was asked to become active again.
+
+    A retired version is not reinstated: the version that replaced it may have
+    been validated against a different scope classification, and a reader of
+    the line would see the same number released twice. Reinstating is a new
+    version made from the old one, validated and audited like every release.
+    """
+
+    def __init__(self, version: int) -> None:
+        self.version = version
+        super().__init__(
+            f"Version {version} is deprecated and is not reactivated. Create a "
+            f"new version from it (POST /versions) and activate that."
+        )
+
+
+class ComparedWorkflowNotFound(OrchestrationError):
+    """The second workflow of a comparison does not exist.
+
+    Its own error, like `TargetWorkflowNotFound`: the workflow in the path
+    exists, the one it is compared with does not, and "Workflow not found"
+    would send the caller looking at the wrong one.
+    """
+
+    def __init__(self, workflow_id: UUID) -> None:
+        self.workflow_id = workflow_id
+        super().__init__(f"The workflow to compare with, {workflow_id}, does not exist.")
+
+
+class ServiceAccountMayNotActivate(OrchestrationError):
+    """A technical account tried to activate a workflow version (CHY-291).
+
+    Activating a version releases a change to what runs — the step change
+    control puts in a person's hands. A CI account may build drafts; releasing
+    one is answered for by someone (decided by Thomas, 12.11.2026). The same
+    group as at the gate and for samples (CHY-275): chy-service-accounts.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "A technical account (group chy-service-accounts) cannot activate a workflow "
+            "version. Activating releases a change; a person has to."
+        )
+
+
+# ── the signature at a gate (CHY-281, CHY-282) ────────────────────────────────
+
+class GateContentDiffers(OrchestrationError):
+    """The checksum sent with a decision is not that of the gate's input.
+
+    The person read one input and the gate holds another: a different pass —
+    the run escalated to the next gate meanwhile, or a loop came round again —
+    or an input changed since it was read. The decision is refused rather than
+    attached to content nobody saw: a signature binds what was read (21 CFR
+    11.70), and the optimistic lock of CONVENTIONS §6 is how it knows.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The content_sha256 sent is not the checksum of this gate's input. Read "
+            "the run's nodes again (GET /v1/workflows/runs/{run_id}/nodes) and decide "
+            "on the input shown there."
+        )
+
+
+class SignedContentNotNamed(OrchestrationError):
+    """In GxP mode a decision came without the checksum of what it was given on.
+
+    The decision is a signature there (21 CFR Part 11), and a signature says
+    which record it signs. Outside GxP mode the checksum is welcome and not
+    required.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This scope is in GxP mode: a decision at the gate is a signature and has "
+            "to name the input it signs. Send the gate's input_sha256 from "
+            "GET /v1/workflows/runs/{run_id}/nodes as content_sha256."
+        )
+
+
+class GateMeaningMissing(OrchestrationError):
+    """In GxP mode the gate fixes no meaning for a signature (CHY-281, E6).
+
+    A signature shows what it means — review, approval, responsibility (21 CFR
+    11.50(a)(3)) — and the meaning belongs to the gate, not to the person
+    deciding. A gate released without one, or released before its scope went
+    into GxP mode, cannot be signed at. Refused rather than given a default:
+    a meaning nobody chose would be a manifestation nobody made. A new version
+    of the workflow with `signature_meaning` on the gate resolves it.
+    """
+
+    def __init__(self, node_ref: str) -> None:
+        self.node_ref = node_ref
+        super().__init__(
+            f"This scope is in GxP mode and the gate {node_ref!r} fixes no "
+            f"signature_meaning. A decision there is a signature and has to state "
+            f"what it means. Release a version of the workflow that sets it."
+        )
+
+
+class SignerNameMissing(OrchestrationError):
+    """In GxP mode the token carries no full name to sign with (CHY-281).
+
+    A signature shows the signer's name in plain text (21 CFR 11.50(a)(1)). It
+    comes from the identity provider's `name` claim in the access token, and
+    without it there is nothing to show — the username in its place would be a
+    manifestation that is not a name. Configuring the claim is the operator's.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This scope is in GxP mode: a decision at the gate is a signature and "
+            "shows the signer's full name. The access token carries no `name` claim; "
+            "the identity provider has to send it."
+        )
+
+
+# ── a sign-in of its own for every signature (CHY-280) ────────────────────────
+
+class FreshSignInRequired(OrchestrationError):
+    """In GxP mode a decision was not signed with a sign-in made for it.
+
+    Every signature needs its own authentication at the identity provider,
+    made after the person asked to sign this decision (REQ-GATE-006; 21 CFR
+    11.200(a)(1), Annex 11 draft §13.3; Thomas, 12.11.2026). `shortfall` says
+    which part was missing (kernel.signatures.SignInShortfall); the remedy is
+    always the same three steps, and the message names them. The transport
+    answers 401 `insufficient_user_authentication` (RFC 9470) — the token is
+    valid, the authentication behind it is not enough for this.
+    """
+
+    _WHY: ClassVar[dict[str, str]] = {
+        "no_signing_request": "the decision names no signing_request",
+        "signing_request_unknown": (
+            "the signing_request is not yours for this gate, this decision and this "
+            "content_sha256"),
+        "signing_request_expired": "the signing_request has expired",
+        "no_sign_in_time": "the access token carries no auth_time",
+        "signed_in_before_request": (
+            "the access token's sign-in (auth_time) is older than the signing_request — "
+            "an earlier sign-in does not count, not even in the same session"),
+        "sign_in_in_the_future": (
+            "the access token's auth_time lies ahead of this service's clock; the "
+            "identity provider's clock needs synchronising"),
+        "sign_in_used": "this sign-in has signed another decision already",
+    }
+
+    def __init__(self, shortfall: str) -> None:
+        self.shortfall = shortfall
+        super().__init__(
+            f"This scope is in GxP mode: every signature needs a sign-in of its own, "
+            f"and {self._WHY[shortfall]}. Ask to sign (POST "
+            f"/v1/workflows/runs/{{run_id}}/signing-requests), sign in again at the "
+            f"identity provider with prompt=login, and send the decision with the new "
+            f"token and the request's id as signing_request."
+        )
+
+
+class SigningRequestOutsideGxpMode(OrchestrationError):
+    """A signing request where no decision is a signature (CHY-280).
+
+    Outside GxP mode a decision is a vote, not a signature, and asks for no
+    sign-in. A request there — or a decision naming one — would be accepted and
+    do nothing; it is refused instead (CONVENTIONS §5). The mode, once on, is
+    never switched off (E5), so a request made in GxP mode stays usable.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This scope is not in GxP mode: a decision at its gates is not a signature "
+            "and needs no signing request. Decide without signing_request."
+        )

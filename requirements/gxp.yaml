@@ -1,0 +1,144 @@
+# Requirements of GxP mode as a bundle (CHY-294). See gate.yaml for the rules of
+# this file format; scripts/requirements.py reads it.
+function:
+  en: GxP mode
+  de: GxP-Modus
+requirements:
+  - id: REQ-GXP-001
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        GxP mode is set per scope and inherited along the chain; a scope below can
+        switch it on and never off; once on, it stays on.
+      de: >-
+        Der GxP-Modus wird je Bereich gesetzt und entlang der Kette vererbt; ein
+        Bereich darunter kann ihn einschalten, nie ausschalten; einmal an, bleibt
+        er an.
+    regulation: "EU GMP Annex 11 (2011) §10"
+    design: [ADR-041, module kernel/gxp_mode.py, module kernel/scopes.py, migration 049]
+    tickets: [CHY-279]
+
+  - id: REQ-GXP-002
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        Switching GxP mode on needs `architect` or `admin` and a second person, and
+        is audited with the scope, who requested it and who confirmed it.
+      de: >-
+        Das Einschalten des GxP-Modus braucht `architect` oder `admin` und eine
+        zweite Person und wird mit Bereich, Anfordernder und Bestätigender
+        auditiert.
+    regulation: "EU GMP Annex 11 (2011) §10, §12.4; 21 CFR 11.10(e), 11.10(g)"
+    design: [ADR-045, module kernel/gxp_mode.py, module kernel/audit.py, migration 049]
+    tickets: [CHY-279]
+
+  - id: REQ-GXP-003
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        In GxP mode whoever started a run, or made a direct call, does not decide
+        on its result — not at the run's gate and not on a sample drawn from it;
+        for a sub-workflow the starters of the runs above count as well, and
+        where they cannot be established the decision is refused. Outside GxP
+        mode an approval by the starter is accepted and marked `self_approved`.
+      de: >-
+        Im GxP-Modus entscheidet, wer einen Lauf gestartet oder einen direkten
+        Aufruf gemacht hat, nicht über dessen Ergebnis — weder am Gate des Laufs
+        noch über eine daraus gezogene Stichprobe; bei einem Sub-Workflow zählen
+        die Starter der Läufe darüber mit, und wo sie sich nicht feststellen
+        lassen, wird die Entscheidung abgewiesen. Außerhalb des GxP-Modus wird
+        eine Freigabe durch den Starter angenommen und als `self_approved`
+        gekennzeichnet.
+    regulation: "21 CFR 11.10(g); PIC/S PI 041-1 §9.8 item 1"
+    design: [ADR-045, module contexts/orchestration/decider.py, module contexts/orchestration/service.py, module kernel/gxp_mode.py]
+    tickets: [CHY-275]
+
+  - id: REQ-GXP-004
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        In GxP mode a decision at a gate, the stopping of a run, a verdict on a
+        sample, a change to a published block, a change of a retention period and
+        a new version of a workflow are refused without a reason; a reason that
+        goes into the audit log is refused where the shipped redaction rules find
+        an identifier in it.
+      de: >-
+        Im GxP-Modus werden eine Entscheidung am Gate, der Abbruch eines Laufs, ein
+        Urteil über eine Stichprobe, die Änderung eines veröffentlichten Blocks,
+        eine Friständerung und eine neue Fassung eines Workflows ohne Begründung
+        abgewiesen; eine Begründung, die ins Audit-Log geht, wird abgewiesen, wo
+        die ausgelieferten Ersetzungsregeln darin einen Bezeichner finden.
+    regulation: "EU GMP Annex 11 (2011) §9; PIC/S PI 041-1 §9.6 item 2"
+    design: [ADR-046, module kernel/gxp_mode.py, module kernel/retention.py, module kernel/redaction.py, module contexts/orchestration/service.py, module contexts/repository/service.py]
+    tickets: [CHY-283]
+
+  - id: REQ-GXP-005
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        In GxP mode no workflow is activated while the content period for it is the
+        default; the trace period is never shorter than the content period;
+        shortening below a set value is refused while a GxP workflow is active; and
+        a scope is not switched into GxP mode while a workflow active in it or below
+        runs on the default, or a scope there keeps the trace for less time than
+        the content.
+      de: >-
+        Im GxP-Modus wird kein Workflow aktiviert, solange seine Inhaltsfrist auf
+        der Vorgabe steht; die Laufspur wird nie kürzer gehalten als der Inhalt;
+        Kürzen unter einen gesetzten Wert wird abgewiesen, solange ein GxP-Workflow
+        aktiv ist; und ein Bereich wird nicht in den GxP-Modus geschaltet, solange
+        ein darin oder darunter aktiver Workflow auf der Vorgabe läuft oder ein
+        Bereich dort die Laufspur kürzer hält als den Inhalt.
+    regulation: "EU GMP Annex 11 (2011) §7.1; EU GMP Annex 11 draft (2025) §17.1; 21 CFR 11.10(c), 11.10(e)"
+    design: [ADR-046, module kernel/retention.py, module kernel/gxp_mode.py, module contexts/orchestration/service.py]
+    tickets: [CHY-302]
+
+  - id: REQ-GXP-006
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        In GxP mode `admin` never decides at a gate and never judges a drawn
+        sample, whatever reviewer role it also holds: administering the
+        installation and reviewing its results are kept apart.
+      de: >-
+        Im GxP-Modus entscheidet `admin` nie am Gate und urteilt nie über eine
+        gezogene Stichprobe, auch nicht mit zusätzlicher Prüfrolle: Die
+        Installation zu verwalten und ihre Ergebnisse zu prüfen, bleibt getrennt.
+    regulation: "EU GMP Annex 11 draft (2025) §11.10; PIC/S PI 041-1 §9.5 item 1; FDA Data Integrity Q&A (2018) Q4; 21 CFR 11.10(g)"
+    catalog: [US-025]
+    design: [module contexts/orchestration/decider.py, module contexts/orchestration/service.py, module kernel/gxp_mode.py]
+    tickets: [CHY-284]
+
+  - id: REQ-GXP-007
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        In GxP mode a workflow version is activated by a second person: whoever
+        created the version or changed its graph as a draft does not activate it,
+        nor does `admin`, and where who created it cannot be established the
+        activation is refused. Outside GxP mode an activation by an author is
+        accepted and marked `self_approved`.
+      de: >-
+        Im GxP-Modus aktiviert eine zweite Person eine Workflow-Fassung: Wer die
+        Fassung angelegt oder ihren Graphen im Entwurf geändert hat, aktiviert sie
+        nicht, ebenso wenig `admin`; lässt sich nicht feststellen, wer sie angelegt
+        hat, wird die Aktivierung abgewiesen. Außerhalb des GxP-Modus wird die
+        Aktivierung durch eine Autorin oder einen Autor angenommen und als
+        `self_approved` gekennzeichnet.
+    regulation: "EU GMP Annex 11 (2011) §10"
+    design: [module contexts/orchestration/decider.py, module contexts/orchestration/service.py, module kernel/gxp_mode.py, module kernel/audit.py]
+    tickets: [CHY-338]

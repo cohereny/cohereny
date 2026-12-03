@@ -79,9 +79,10 @@ async def _edge(pool, workflow: UUID, source: UUID, target: UUID, *,
 
 
 async def _loop(pool, scope: UUID, *, with_review: bool) -> UUID:
+    # Built as a draft and released afterwards: since 052 the database refuses
+    # a node on a released workflow, also from a fixture.
     workflow = await pool.fetchval(
-        "INSERT INTO workflow_definitions (scope_id, name, status) VALUES ($1, 'it', 'active') "
-        "RETURNING id", scope)
+        "INSERT INTO workflow_definitions (scope_id, name) VALUES ($1, 'it') RETURNING id", scope)
     start = await _node(pool, workflow, "start", "llm_call", task_type="draft",
                         input_mapping=json.dumps({"prompt": "run.brief"}))
     draft = await _node(pool, workflow, "draft", "llm_call", task_type="draft",
@@ -95,6 +96,7 @@ async def _loop(pool, scope: UUID, *, with_review: bool) -> UUID:
     if with_review:
         review = await _node(pool, workflow, "review", "human_review")
         await _edge(pool, workflow, check, review, label="default")
+    await pool.execute("UPDATE workflow_definitions SET status = 'active' WHERE id = $1", workflow)
     return workflow
 
 

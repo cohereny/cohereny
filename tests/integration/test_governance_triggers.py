@@ -37,6 +37,7 @@ pytestmark = pytest.mark.integration
 
 # ── 011: the audit log is append-only ─────────────────────────────────────────
 
+@pytest.mark.usefixtures("it_probe_action")
 class TestAuditLogIsAppendOnly:
     async def _entry(self, pool):
         actor = await resolve_actor(pool, _caller("admin"))
@@ -46,7 +47,10 @@ class TestAuditLogIsAppendOnly:
     @pytest.mark.parametrize("statement", [
         "UPDATE audit_log SET action = 'rewritten'",
         "DELETE FROM audit_log",
-        "TRUNCATE audit_log",
+        # CHY-290: since 055 a plain TRUNCATE is refused before any trigger,
+        # because the chain's links refer to the entries (test_audit_chain_db.py).
+        # CASCADE is what gets past that, and the trigger refuses it.
+        "TRUNCATE audit_log CASCADE",
     ], ids=["update", "delete", "truncate"])
     async def test_rewriting_the_log_is_refused(self, pool, owner_pool, statement):
         """TRUNCATE is the case the DO INSTEAD NOTHING rules of 001 never
@@ -186,6 +190,7 @@ async def test_a_run_with_a_transparency_record_cannot_be_deleted(system_pool):
 
 # ── 010 + kernel: Art. 17, end to end ─────────────────────────────────────────
 
+@pytest.mark.usefixtures("it_probe_action")
 async def test_anonymization_removes_the_person_and_keeps_the_record(pool):
     """The obligation has two halves, and each is easy to satisfy alone.
 
@@ -197,7 +202,7 @@ async def test_anonymization_removes_the_person_and_keeps_the_record(pool):
     await resolve_actor(pool, admin)                    # the one who erases
     subject = _caller("contributor")
     person = await resolve_actor(pool, subject)
-    await write_audit(pool, action="it.did_something", actor_id=person.id,
+    await write_audit(pool, action="it.probe", actor_id=person.id,
                       target=target_ref("it", uuid4()), payload={})
 
     result = await anonymize_actor(pool, admin, person.id)
@@ -212,7 +217,7 @@ async def test_anonymization_removes_the_person_and_keeps_the_record(pool):
 
     # The record of what they did survives, still pointing at the same row.
     assert await pool.fetchval(
-        "SELECT count(*) FROM audit_log WHERE actor_id = $1 AND action = 'it.did_something'",
+        "SELECT count(*) FROM audit_log WHERE actor_id = $1 AND action = 'it.probe'",
         person.id,
     ) == 1
     # And the erasure itself is on record, without a trace of who it was.

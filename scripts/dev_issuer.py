@@ -28,6 +28,11 @@ What it imitates, and nothing more:
   logs in through them (CHYUI-9); a local UI needs them and that is CHY-189's
   decision, not a guess made here.
 
+  The sign-in claims (CHY-280): `auth_time`, `amr` and `acr`, as Authentik's
+  access token carries them. Each token request is a sign-in — there is no
+  session — so `auth_time` is the time of the request. A signature in GxP
+  mode needs a sign-in after its signing request; here that is a new token.
+
 Who gets which token:
   The username names the role: consumer, contributor, reviewer, architect or
   admin; the token carries the matching group (kernel/roles.py).
@@ -126,6 +131,19 @@ class Issuer:
             "aud": client_id,
             "sub": f"dev-issuer:{username}",
             "preferred_username": username,
+            # The full name a signature in GxP mode shows (CHY-281), as
+            # Authentik puts it into the access token (measured 17.11.2026).
+            "name": f"Dev {username.replace('-', ' ').title()}",
+            # The sign-in (CHY-280), as Authentik puts it into the access token
+            # (measured 17.11.2026). Every token here is a sign-in of its own:
+            # the request names the user and a password, as prompt=login makes
+            # Authentik ask for them. There is no session to renew from, so
+            # auth_time is always now — what a signature in GxP mode needs
+            # after its signing request, and what a token from before the
+            # request does not have.
+            "auth_time": now,
+            "amr": ["pwd"],
+            "acr": "dev-issuer",
             "groups": [group],
             "iat": now,
             "nbf": now,

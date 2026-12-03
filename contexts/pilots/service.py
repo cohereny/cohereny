@@ -437,7 +437,8 @@ async def cancel_or_delete(
     rules.check_ownership(owner_id=owner, actor_id=deleter.id)
 
     disposition = rules.plan_disposition(
-        status=status, in_flight=registry.in_flight(run_id)
+        status=status, in_flight=registry.in_flight(run_id),
+        gate_open=registry.has_oversight_gate(run_id),
     )
 
     if disposition is Disposition.DELETE:
@@ -492,8 +493,9 @@ async def cancel_or_delete(
             )
         return "cancelling"
 
-    # Disposition.MARK_FAILED — the database says running, this process has
-    # never heard of the run. It restarted; nothing will ever finish it.
+    # Disposition.MARK_FAILED — the database says pending, running or at the
+    # gate, this process has never heard of the run. It restarted; nothing will
+    # ever finish it (CHY-326: pending and a lost gate end here too, at once).
     async with acting.acting_as(pool, deleter.id) as conn, conn.transaction():
         await store.mark_failed(conn, run_id, "Cancelled by user (run not in flight)")
         await write_audit(

@@ -11,15 +11,17 @@ Workflow-as-data is the product feature: workflows live in the database and
 change at runtime without a deployment. A configuration file would move the
 whole thing back into the release cycle.
 
-Two endpoints stay 501 on purpose. `GET /{id}/versions` and
-`PUT /{id}/nodes/{id}` need the version lineage of arc42 §5.6
-(`superseded_by_version`), which migration 018 adds as a column and nothing
-yet writes — a new version of a workflow is a copy of its whole graph, and
-that belongs with the runner (CHY-127) that has to pin one.
+A released workflow changes by a **new version** (CHY-291): `POST
+/{id}/versions` copies the whole graph into a draft, the draft is edited like
+any other — `POST /nodes`, `PUT /nodes/{id}`, `POST`/`DELETE /connections` —
+and its activation retires the version before it (E9). The versions of one
+workflow share `lineage_id`; `GET /{id}/versions` lists them and
+`GET /{id}/compare/{other}` says what differs. A released graph is frozen in
+the database, not only here (migration 052), and the audit entry of every
+activation carries the SHA-256 of the definition that was validated.
 
-What executes these graphs does not exist yet. ADR-028 decided an own runner
-over LangGraph; CHY-127 builds it. Until then this is a place to *define*
-workflows, and the validator is what keeps a definition honest.
+The runner that executes these graphs is `contexts/orchestration/runner.py`
+(ADR-028, CHY-127); its routes are the second half of this file.
 
 Called by:
   - Clients building workflow structures (architects)
@@ -30,14 +32,22 @@ Dependencies:
 import functools
 import json
 from collections.abc import Mapping
-from typing import Any
+from dataclasses import dataclass
+from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from pydantic import AwareDatetime, BaseModel, Field
 
 from api.deps import CurrentUser, require_auth
-from api.v1._planned import not_implemented, planned
-from api.v1._responses import FORBIDDEN, NOT_FOUND
+from api.v1._responses import (
+    FORBIDDEN,
+    NOT_FOUND,
+    REVIEW_DECISION,
+    SELF_APPROVAL_HEADER,
+    SIGN_IN_REQUIRED,
+    UNPROCESSABLE,
+)
 from api.config import settings
 from contexts.orchestration import service
 from contexts.orchestration.errors import (
@@ -56,12 +66,16 @@ from contexts.orchestration.schema import (
     ConnectionCreate,
     OversightDecision,
     NodeCreate,
+    NodeUpdate,
     RunCancelRequest,
     RunDocumentsOut,
     RunNodesOut,
     RunResolvedOut,
     RunResolveRequest,
+    SigningRequestCreate,
+    SigningRequestOut,
     ValidationOut,
+    WorkflowComparisonOut,
     WorkflowConnection,
     WorkflowCreate,
     WorkflowDefinition,
@@ -70,6 +84,12 @@ from contexts.orchestration.schema import (
     WorkflowRunOut,
     WorkflowRunStart,
     WorkflowStatusPut,
+    WorkflowVersionCreate,
+    WorkflowVersionsOut,
+    # finding runs (CHY-286)
+    RunFilter,
+    RunListOut,
+    RunStatus,
 )
 from contexts.repository import service as repository
 from contexts.repository.schema import ComposeRequest
@@ -96,6 +116,35 @@ _GRAPH_CONFLICT = {
                          "validate (CHY-82) — or, on activation, it counts as "
                          "high-risk and its scope keeps logs for less than six "
                          "months (AI Act Art. 26(6), CHY-266)."}
+}
+
+#: What a decision at a gate meets beyond the review rules, now that it may be
+#: a signature (CHY-281, CHY-282). Its own 409: the graph conflict above says
+#: nothing about a gate.
+_GATE_CONFLICT = {
+    409: {"description": "The run is not waiting at a gate, this person or area "
+                         "has decided there already, the gate is below its "
+                         "minimum (CHY-223) — or the decision is a signature "
+                         "that cannot be given: content_sha256 is not the "
+                         "checksum of the gate's input (CHY-282), or, in GxP "
+                         "mode, the gate fixes no signature_meaning (CHY-281). "
+                         "Outside GxP mode: a signing_request was sent, where "
+                         "nothing is signed (CHY-280)."},
+    422: {**UNPROCESSABLE[422],
+          "description": "The request is incomplete — in GxP mode a decision "
+                         "without content_sha256 (CHY-282), at a gate with areas "
+                         "one without the area where several apply (CHY-180) — "
+                         "or a field failed validation."},
+}
+
+
+#: What asking to sign meets beyond the review rules (CHY-280): the 409s of a
+#: decision at the gate, and one more — a scope that is not in GxP mode.
+_SIGNING_REQUEST_CONFLICT = {
+    409: {"description": "The scope is not in GxP mode, so there is nothing to sign "
+                         "(CHY-280) — or the run is not waiting at a gate, "
+                         "content_sha256 is not the checksum of the gate's input "
+                         "(CHY-282), or the gate fixes no signature_meaning (CHY-281)."},
 }
 
 
@@ -126,6 +175,47 @@ def get_placeholders(pool=Depends(get_pool)) -> service.Placeholders:
         policy_for=functools.partial(policy_or_shipped, pool), keys=mapping_keys())
 
 
+# Declared before /{workflow_id}: FastAPI tries routes in order, and that one
+# would take "runs" for a workflow id and answer 422 (CHY-286).
+class RunListParams(BaseModel):
+    """The filters of the run list, as query parameters (CHY-286)."""
+
+    status: list[RunStatus] = Field(
+        default=[], max_length=10,
+        description="One or more states; any of them matches. 'failed', 'rejected', "
+                    "'cancelled' and 'expired' are the runs that did not end as planned.")
+    workflow_id: UUID | None = Field(default=None, description="Runs of this workflow version.")
+    started_by: UUID | None = Field(
+        default=None,
+        description="Runs this person started. Admin only, except for one's own id.")
+    since: AwareDatetime | None = Field(
+        default=None, description="Runs created at or after this instant (with time zone).")
+    until: AwareDatetime | None = Field(
+        default=None, description="Runs created before this instant (with time zone).")
+    after: UUID | None = Field(
+        default=None, description="Continue after this run: the id of the last item of "
+                                  "the previous page.")
+    limit: int = Field(default=50, ge=1, le=service.RUN_PAGE_MAX)
+
+
+@router.get("/runs", response_model=RunListOut, responses=FORBIDDEN)
+async def list_runs(
+    params: Annotated[RunListParams, Query()],
+    actor: CurrentUser = Depends(require_auth),
+    pool=Depends(get_pool),
+) -> RunListOut:
+    """Runs the caller may see, newest first — without their content.
+
+    The same people see a run here as by its id (CHY-92). Open a run for its
+    input and result; read its history at GET /v1/audit-log?target=workflow_run:{id}.
+    """
+    if params.since is not None and params.until is not None and params.since >= params.until:
+        raise HTTPException(status_code=422, detail="since must lie before until.")
+    filters = RunFilter(statuses=tuple(params.status), workflow_id=params.workflow_id,
+                        started_by=params.started_by, since=params.since, until=params.until)
+    return await service.list_runs(pool, actor, filters, after=params.after, limit=params.limit)
+
+
 @router.get("/{workflow_id}", response_model=WorkflowDefinition, responses=NOT_FOUND)
 async def get_workflow(
     workflow_id: UUID,
@@ -139,9 +229,76 @@ async def get_workflow(
     return await service.get_workflow(pool, actor, workflow_id)
 
 
-@router.get("/{workflow_id}/versions", **planned("CHY-127"))
-async def list_versions(workflow_id: str, actor: CurrentUser = Depends(require_auth)) -> None:
-    not_implemented("CHY-127")
+@router.get("/{workflow_id}/versions", response_model=WorkflowVersionsOut, responses=NOT_FOUND)
+async def list_versions(
+    workflow_id: UUID,
+    actor: CurrentUser = Depends(require_auth),
+    pool=Depends(get_pool),
+) -> WorkflowVersionsOut:
+    """Every version of the workflow this version belongs to, oldest first.
+
+    Without graphs — `/graph` on each. Any version's id leads to the whole line.
+    """
+    return await service.list_versions(pool, actor, workflow_id)
+
+
+_VERSION_CONFLICT = {
+    409: {"description": "The source is a draft (edit it instead), or the line already "
+                         "has a draft — one change at a time per workflow (CHY-291)."}
+}
+
+
+@router.post(
+    "/{workflow_id}/versions",
+    response_model=WorkflowDefinition,
+    status_code=201,
+    responses={**FORBIDDEN, **NOT_FOUND, **_VERSION_CONFLICT},
+)
+async def create_version(
+    workflow_id: UUID,
+    body: WorkflowVersionCreate | None = None,
+    actor: CurrentUser = Depends(require_auth),
+    pool=Depends(get_pool),
+) -> WorkflowDefinition:
+    """A new version of a released workflow: its whole graph, copied into a draft.
+
+    The answer is the draft with its nodes and edges — new ids, the same refs.
+    Edit it as any draft; activating it retires the version that is active now,
+    in the same transaction (E9). Runs that are under way stay on the version
+    they started on.
+
+    The optional `reason` goes into the audit entry `workflow.version_created`,
+    which is where change control reads why a version exists. It is refused
+    with 422 where the shipped redaction rules find an identifier in it.
+    """
+    return await service.create_version(pool, actor, workflow_id,
+                                        body or WorkflowVersionCreate())
+
+
+_COMPARED_NOT_FOUND = {
+    404: {"description": "The workflow in the path, or the one to compare with, "
+                         "does not exist — the body says which."}
+}
+
+
+@router.get(
+    "/{workflow_id}/compare/{other_workflow_id}",
+    response_model=WorkflowComparisonOut,
+    responses=_COMPARED_NOT_FOUND,
+)
+async def compare_workflows(
+    workflow_id: UUID,
+    other_workflow_id: UUID,
+    actor: CurrentUser = Depends(require_auth),
+    pool=Depends(get_pool),
+) -> WorkflowComparisonOut:
+    """What differs between two versions, node by node and edge by edge.
+
+    Matched by `node_ref`, not by id — a copy has new ids and the same refs.
+    `identical` compares the two digests that `workflow.activated` carries, so
+    "identical here" and "the same digest in the audit log" are one statement.
+    """
+    return await service.compare_versions(pool, actor, workflow_id, other_workflow_id)
 
 
 @router.put(
@@ -166,6 +323,12 @@ async def set_workflow_status(
 
     Back to `draft` only from `draft`: a released or retired workflow answers
     **409**, because in draft its graph could change underneath its runs.
+
+    Activating is a person's release: a technical account answers **403**
+    everywhere. In a scope in GxP mode a second person releases (CHY-338):
+    whoever created the version or changed its graph as a draft, and every
+    `admin`, answers **403**. Outside GxP mode `workflow.activated` marks an
+    author's own release `self_approved`.
     """
     return await service.set_workflow_status(pool, actor, workflow_id, body,
                                              limits=document_limits())
@@ -215,9 +378,46 @@ async def add_node(
     return await service.add_node(pool, actor, workflow_id, body)
 
 
-@router.put("/{workflow_id}/nodes/{node_id}", **planned("CHY-127"))
-async def update_node(workflow_id: str, node_id: str, actor: CurrentUser = Depends(require_auth)) -> None:
-    not_implemented("CHY-127")
+@router.put(
+    "/{workflow_id}/nodes/{node_id}",
+    response_model=WorkflowNode,
+    responses={**FORBIDDEN, **NOT_FOUND, **_GRAPH_CONFLICT},
+)
+async def update_node(
+    workflow_id: UUID,
+    node_id: UUID,
+    body: NodeUpdate,
+    actor: CurrentUser = Depends(require_auth),
+    pool=Depends(get_pool),
+) -> WorkflowNode:
+    """Replace a node of a draft, its ref excepted (CHY-291).
+
+    The body is the whole node as it should be from now on — a field left out
+    goes back to its default. Draft only: a released graph changes by a new
+    version. Audited as `workflow.node_changed` with the fields that differ.
+    """
+    return await service.update_node(pool, actor, workflow_id, node_id, body)
+
+
+@router.delete(
+    "/{workflow_id}/nodes/{node_id}",
+    status_code=204,
+    responses={**FORBIDDEN, **NOT_FOUND, **_GRAPH_CONFLICT},
+)
+async def delete_node(
+    workflow_id: UUID,
+    node_id: UUID,
+    actor: CurrentUser = Depends(require_auth),
+    pool=Depends(get_pool),
+) -> None:
+    """Remove a node of a draft, with every edge into or out of it (CHY-291).
+
+    Draft only: a released graph is frozen, and changes by a new version. A
+    draft that loses its gate this way is refused at activation, not here —
+    rebuilding is free while nothing runs. Audited as `workflow.node_removed`
+    with the node's ref and type and the removed edges by their ends' refs.
+    """
+    await service.remove_node(pool, actor, workflow_id, node_id)
 
 
 @router.post(
@@ -852,17 +1052,81 @@ async def upload_document(
                                           limits=document_limits())
 
 
+#: What the `Cohereny-Notice` header says when the starter approved their own
+#: run (CHY-275, E4). ASCII: a header value.
+GATE_SELF_APPROVAL_NOTICE = (
+    "self-approved gate decision: the person who started this run approved its "
+    "result, nobody second reviewed it (see SECURITY.md)"
+)
+
+
+@dataclass(frozen=True)
+class GateAccess:
+    """The two views of a run a decision at its gate needs (CHY-92).
+
+    The caller's pool, in which the person is checked in their own context,
+    and the engine with the system pool, which continues the run afterwards.
+    One dependency: the two travel together into `record_oversight` and
+    nowhere else, and the route has the response to carry as well.
+    """
+
+    caller_pool: object
+    engine: service.Engine
+
+
+def get_gate_access(pool=Depends(get_pool),
+                    engine: service.Engine = Depends(get_engine)) -> GateAccess:
+    return GateAccess(caller_pool=pool, engine=engine)
+
+
+@router.post(
+    "/runs/{run_id}/signing-requests",
+    response_model=SigningRequestOut,
+    status_code=201,
+    responses={**NOT_FOUND, **_SIGNING_REQUEST_CONFLICT, **REVIEW_DECISION},
+)
+async def request_signature(
+    run_id: UUID,
+    body: SigningRequestCreate,
+    actor: CurrentUser = Depends(require_auth),
+    pool=Depends(get_pool),
+) -> SigningRequestOut:
+    """Ask to sign one decision at the gate a run waits at — in GxP mode (CHY-280).
+
+    In GxP mode every decision at a gate is an electronic signature, and every
+    signature needs a sign-in of its own at the identity provider: one made
+    for that decision, not the one the session began with (REQ-GATE-006). The
+    order is how this service knows:
+
+    1. Ask to sign here, naming the decision and the gate's `input_sha256`.
+    2. Sign in again at the identity provider with `prompt=login` (and
+       `max_age=0`), within `expires_at`.
+    3. Send the decision to `POST /runs/{run_id}/oversight` with the new token
+       and this request's `id` as `signing_request`. It counts only if the
+       token's `auth_time` is at or after `requested_at`; each request and
+       each sign-in signs once.
+
+    Refused before the sign-in, so nobody signs in to be turned away: what the
+    decision itself would refuse — role, technical account, starter and admin
+    in GxP mode, the checksum, a gate without a meaning, a token without the
+    full name. Outside GxP mode there is nothing to sign: 409.
+
+    Audited as `workflow.signing_requested`.
+    """
+    return await service.request_signature(pool, actor, run_id, body)
+
+
 @router.post(
     "/runs/{run_id}/oversight",
     response_model=WorkflowRunOut,
-    responses={**FORBIDDEN, **NOT_FOUND, **_GRAPH_CONFLICT},
+    responses={**NOT_FOUND, **_GATE_CONFLICT, **REVIEW_DECISION, **SIGN_IN_REQUIRED},
 )
 async def decide_oversight(
     run_id: UUID,
     body: OversightDecision,
+    response: Response,
     actor: CurrentUser = Depends(require_auth),
-    pool=Depends(get_pool),
-    engine: service.Engine = Depends(get_engine),
+    access: GateAccess = Depends(get_gate_access),
 ) -> WorkflowRunOut:
     """A human decides at the gate, and the run continues — or stops for good.
 
@@ -878,6 +1142,27 @@ async def decide_oversight(
     a rule rather than an omission: a gate that approves on silence is not a
     gate (ADR-004). What happens when nobody decides is configured on the node
     as `reject` or `escalate`.
+
+    Whoever started the run is too close to its result (CHY-275). Where the
+    workflow's scope is in GxP mode they are refused, and so is an `admin`
+    (CHY-284); elsewhere an approval by the starter is accepted, audited as
+    `self_approved` and answered with the `Cohereny-Notice` header.
+
+    Where the scope is in GxP mode the decision is an electronic signature
+    (CHY-281, CHY-282): it names the input it signs with `content_sha256`, the
+    gate fixes its meaning, and the token carries the signer's full name in
+    the `name` claim. Every decision is bound to the checksum of the gate's
+    input; `GET /runs/{run_id}/nodes` shows each one with its state, and one
+    whose input has changed since as unsigned.
+
+    And in GxP mode every signature has a sign-in of its own (CHY-280): the
+    decision names a `signing_request` (`POST /runs/{run_id}/signing-requests`)
+    and comes with a token from a sign-in after it. Otherwise 401
+    `insufficient_user_authentication` (RFC 9470), with the reason in
+    `shortfall`; a renewed token does not help, a new sign-in does.
     """
-    advance = await service.record_oversight(pool, actor, run_id, body, engine=engine)
+    advance = await service.record_oversight(access.caller_pool, actor, run_id, body,
+                                             engine=access.engine)
+    if advance.self_approved:
+        response.headers[SELF_APPROVAL_HEADER] = GATE_SELF_APPROVAL_NOTICE
     return advance.run

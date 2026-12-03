@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+import pytest
+
 from contexts.orchestration.graph import Edge, Graph, Node
 from contexts.orchestration.runner import (
     DEFAULT_LABEL,
@@ -33,6 +35,7 @@ from contexts.orchestration.runner import (
     fire,
     plan,
     ready,
+    round_limit,
 )
 
 
@@ -159,6 +162,37 @@ class TestJoinPolicies:
         graph, j_l, j_r, join = self._fork_join(FIRST_WINS)
         state = RunState(tokens={j_l.id: 1})
         assert set(consume(graph, state, join.id)) == {j_l.id, j_r.id}
+
+    @pytest.mark.req("REQ-RUN-008")
+    def test_a_wait_all_join_left_waiting_fails_the_run_instead_of_completing_it(self):
+        """R2-01 of the code review (CHY-325).
+
+        One branch has arrived, the other never will: nothing is ready, nothing
+        is in flight, and a token waits at the join. Until CHY-325 `plan` read
+        that as the end of the run, and everything after the join — a gate
+        among it — was skipped by a run recorded as `complete`.
+        """
+        graph, j_l, j_r, join = self._fork_join(WAIT_ALL)
+        start, left = graph.nodes[0], graph.nodes[1]
+        state = RunState(tokens={j_l.id: 1}, completed={start.id: 1, left.id: 1})
+
+        result = plan(graph, state)
+
+        assert result.outcome is Outcome.FAILED
+        assert result.stranded == (join.id,)
+        assert "left → join" in result.reason
+        assert "right → join" in result.reason
+
+    @pytest.mark.req("REQ-RUN-008")
+    def test_a_join_still_waiting_on_a_branch_in_flight_keeps_running(self):
+        """Counter-probe: the token at the join is not stranded while the other
+        branch is still at work — the run waits for it, as before."""
+        graph, j_l, _, _ = self._fork_join(WAIT_ALL)
+        start, left, right = graph.nodes[0], graph.nodes[1], graph.nodes[2]
+        state = RunState(tokens={j_l.id: 1}, completed={start.id: 1, left.id: 1},
+                         in_flight=frozenset({right.id}))
+
+        assert plan(graph, state).outcome is Outcome.RUN
 
     def test_a_plain_node_consumes_only_what_armed_it(self):
         a, b, c = _n("a"), _n("b"), _n("c")
@@ -376,3 +410,33 @@ class TestPlan:
         result = plan(graph, released)
         assert result.outcome is Outcome.RUN
         assert _refs(graph, result.steps) == {"after"}
+
+
+# ── the round limit (CHY-327) ─────────────────────────────────────────────────
+
+class TestRoundLimit:
+    """Derived from the definition, not fixed (ADR-026, R2-05)."""
+
+    @pytest.mark.req("REQ-RUN-004")
+    def test_a_graph_without_loops_gets_twice_its_nodes(self):
+        a, b, c = _n("a"), _n("b"), _n("c")
+        assert round_limit(Graph([a, b, c], [_e(a, b), _e(b, c)])) == 2 * 3
+
+    @pytest.mark.req("REQ-RUN-004")
+    def test_every_loop_limit_adds_laps_of_the_whole_graph(self):
+        """Summed, not multiplied: the counters are per edge and run, so an
+        inner loop does not start over with each lap of the outer one."""
+        a, b, c = _n("a"), _n("b"), _n("c")
+        graph = Graph([a, b, c], [_e(a, b), _e(b, c), _e(c, b, loop_limit=70),
+                                  _e(c, a, loop_limit=5)])
+        assert round_limit(graph) == 2 * 3 * (1 + 70 + 5)
+
+    @pytest.mark.req("REQ-RUN-004")
+    def test_the_case_of_the_review_fits(self):
+        """Three nodes in a loop with loop_limit 70 take 71 laps of three
+        rounds — 213, more than the fixed 200 that stood here before."""
+        start, draft, refine, check = _n("start"), _n("draft"), _n("refine"), _n("check")
+        graph = Graph([start, draft, refine, check], [
+            _e(start, draft), _e(draft, refine), _e(refine, check),
+            _e(check, draft, loop_limit=70)])
+        assert round_limit(graph) >= 1 + 71 * 3

@@ -86,26 +86,38 @@ def check_awaiting_oversight(status: str) -> None:
         raise NotAwaitingOversight(status)
 
 
-def plan_disposition(*, status: str, in_flight: bool) -> Disposition:
+def plan_disposition(*, status: str, in_flight: bool, gate_open: bool = False) -> Disposition:
     """Decide what cancelling or deleting a run in this state means.
 
     Order matters and is not arbitrary: terminal first (nothing to cancel), then
     the oversight gate (a blocked thread must be released before anything else
     can proceed), then the in-process cancel signal, and only then the fallback
-    for a run the database calls running but this process has never heard of.
+    for a run the database calls unfinished but this process has never heard of.
 
-    Raises RunNotCancellable for a state none of those cover — pending without
-    a thread, for instance.
+    `gate_open` says whether a thread of this process waits at the run's gate.
+    Without one the gate is gone with the process that held it, and releasing
+    it would only set the run back to `running` for a second DELETE to end
+    (R9-07, CHY-326). The same fallback covers `pending` without a thread: the
+    process restarted before the run began, and until CHY-326 such a run could
+    be neither cancelled nor deleted — and the purge reaches only finished
+    pilot runs, so it kept its content for good.
+
+    Raises RunNotCancellable only for a state none of those cover — one this
+    module does not know.
     """
     if status in TERMINAL_STATES:
         return Disposition.DELETE
-    if status == RunStatus.AWAITING_OVERSIGHT:
+    if status == RunStatus.AWAITING_OVERSIGHT and gate_open:
         return Disposition.RELEASE_GATE
     if in_flight:
         return Disposition.CANCEL_IN_FLIGHT
-    if status == RunStatus.RUNNING:
+    if status in _UNFINISHED:
         return Disposition.MARK_FAILED
     raise RunNotCancellable(status)
+
+
+#: The states a run of a lost process can be left in (CHY-326).
+_UNFINISHED = frozenset({RunStatus.PENDING, RunStatus.RUNNING, RunStatus.AWAITING_OVERSIGHT})
 
 
 def contain_input_file(base_dir: str | Path, input_file: str) -> Path:

@@ -36,8 +36,8 @@ COPY migrations/ ./migrations/
 # `cc`, but none of the packages: they live in /app, and a console script does
 # not look there. uvicorn did, because it starts in /app, and so the API ran
 # while every `cc` command in the image failed with "No module named 'cli'" —
-# among them `cc retention purge` and `cc oversight expire`, which the
-# operator's timer starts. Installing after the copy would rebuild the
+# among them `cc retention purge` and `cc oversight expire` (and since CHY-326
+# `cc runs reap`), which the operator's timer starts. Installing after the copy would rebuild the
 # dependency layer on every change of a source file; one path is cheaper.
 ENV PYTHONPATH=/app
 

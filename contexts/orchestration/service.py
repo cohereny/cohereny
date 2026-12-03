@@ -18,14 +18,20 @@ Dependencies:
 """
 from __future__ import annotations
 
+import itertools
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
 from contexts.orchestration import conditions
 from contexts.orchestration import dataflow
+from contexts.orchestration import decider
+from contexts.orchestration import definition
+from contexts.orchestration import execution
 from contexts.orchestration import graph as analysis
 from contexts.orchestration import output_schema
 from contexts.orchestration import runner
@@ -74,7 +80,6 @@ from contexts.orchestration.errors import (
     NotInReviewArea,
     OversightGateMissing,
     SampleAlreadyJudged,
-    ServiceAccountMayNotDecide,
     SampleContentPurged,
     SampleNotFound,
     ReviewAreaAmbiguous,
@@ -93,10 +98,25 @@ from contexts.orchestration.errors import (
     WorkflowInvalid,
     WorkflowNotEditable,
     WorkflowNotFound,
+    # versions of a workflow (CHY-291)
+    ComparedWorkflowNotFound,
+    ServiceAccountMayNotActivate,
+    WorkflowVersionInProgress,
+    WorkflowVersionRetired,
+    WorkflowVersionSourceIsDraft,
+    # the signature at a gate (CHY-281, CHY-282)
+    GateContentDiffers,
+    GateMeaningMissing,
+    SignedContentNotNamed,
+    SignerNameMissing,
+    # a sign-in of its own for every signature (CHY-280)
+    FreshSignInRequired,
+    SigningRequestOutsideGxpMode,
 )
 from contexts.orchestration.schema import (
     ContextRequirements,
     DocumentFinding,
+    GateSignatureOut,
     NodeExecutionOut,
     OversightDecision,
     ReviewSampleDetail,
@@ -121,14 +141,31 @@ from contexts.orchestration.schema import (
     WorkflowNode,
     WorkflowConnection,
     WorkflowStatusPut,
+    # versions of a workflow (CHY-291)
+    NodeUpdate,
+    WorkflowComparisonOut,
+    WorkflowVersionCreate,
+    WorkflowVersionsOut,
+    # finding runs (CHY-286)
+    RunFilter,
+    RunListOut,
+    RunSummaryOut,
+    # a sign-in of its own for every signature (CHY-280)
+    SigningRequestCreate,
+    SigningRequestOut,
 )
-from kernel import acting, current_call, mapping_cipher, review_areas
+from kernel import acting, current_call, digest, gxp_mode, mapping_cipher, review_areas, signatures
 from kernel.access import require
 from kernel.audit import (
     ACTION_DIRECT_CALL_SAMPLE_REVIEWED,
     ACTION_WORKFLOW_ACTIVATED,
+    ACTION_WORKFLOW_CONNECTION_ADDED,
+    ACTION_WORKFLOW_CONNECTION_REMOVED,
     ACTION_WORKFLOW_CREATED,
+    ACTION_WORKFLOW_NODE_ADDED,
     ACTION_RUN_CANCELLED,
+    ACTION_RUN_COMPLETED,
+    ACTION_RUN_FAILED,
     ACTION_RUN_CONTENT_RESOLVED,
     ACTION_RUN_DOCUMENT_RECEIVED,
     ACTION_RUN_ESCALATED,
@@ -139,10 +176,18 @@ from kernel.audit import (
     ACTION_RUN_OVERSIGHT,
     ACTION_RUN_STARTED,
     ACTION_WORKFLOW_DEPRECATED,
+    # versions of a workflow (CHY-291)
+    ACTION_WORKFLOW_NODE_CHANGED,
+    ACTION_WORKFLOW_NODE_REMOVED,
+    ACTION_WORKFLOW_VERSION_CREATED,
+    # a sign-in of its own for every signature (CHY-280)
+    ACTION_RUN_SIGNING_REQUESTED,
+    entries_for,
     target_ref,
     write_audit,
 )
-from kernel.identity import Caller, resolve_actor
+from kernel.errors import AccessDenied, CursorUnknown
+from kernel.identity import Caller, display_names, full_name_of, resolve_actor, sign_in_of
 from kernel.redaction import (
     RedactionPolicy,
     identifiers_from,
@@ -152,13 +197,20 @@ from kernel.redaction import (
     rebased,
     redact,
     redact_structure,
+    refuse_identifiers_in,
     renamed,
     reserve,
     resolved,
 )
 from kernel import retention
-from kernel.retention import Periods, RetentionClass
+from kernel.retention import Periods, PurgeResult, RetentionClass
 import steps
+# CHY-290: the seal of a finished run, and the check of every seal.
+from contexts.orchestration import seal
+from kernel import audit_chain
+from kernel.audit import ACTION_RETENTION_PURGED, ACTION_RUN_SEALED
+
+logger = logging.getLogger(__name__)
 
 #: Graph changes are allowed only here. The same rule context_blocks follows:
 #: what a reviewer released must not change underneath the release.
@@ -320,27 +372,111 @@ async def create_workflow(pool, caller: Caller, body: WorkflowCreate) -> Workflo
         await write_audit(
             conn, action=ACTION_WORKFLOW_CREATED, actor_id=author.id,
             target=target_ref("workflow", row["id"]),
-            payload={"name": body.name, "scope_id": str(body.scope_id)},
+            # The risk class decides what every gate of this workflow asks at
+            # least (CHY-223); who set it, and to what, is part of the record
+            # of creating the workflow (CHY-285). None is a value too: it
+            # means "nobody classified", and that counts as high.
+            payload={"name": body.name, "scope_id": str(body.scope_id),
+                     "version": row["version"], "risk_class": body.risk_class},
         )
     return _definition_out(row)
 
 
-async def _require_draft(conn, workflow_id: UUID) -> None:
+async def _require_draft(conn, workflow_id: UUID):
+    """Lock the workflow and return its row; refuse if it is not a draft."""
     row = await store.lock_workflow(conn, workflow_id)
     if row is None:
         raise WorkflowNotFound
     if row["status"] != EDITABLE_STATUS:
         raise WorkflowNotEditable(row["status"])
+    return row
+
+
+# ── the graph in the audit log (CHY-285) ──────────────────────────────────────
+#
+# What an entry about a node or an edge carries, in one place: `add_node` and
+# `add_connection` write it, and a copy of a graph into a new version (CHY-291)
+# writes the same entries for the nodes and edges it copies, so a reader of the
+# log meets one shape for one fact.
+#
+# Structure in full, free text by field name. A node's config holds prompt
+# templates, its mappings and output schema are definitions a person wrote;
+# like a block's content (ADR-045) they belong in the table that holds the
+# graph, not in a log that is never deleted. What is in full is what a
+# reviewer asks about: which node of which type, what it reviews and how, and
+# which edge joins which nodes under which condition.
+
+#: Node columns copied into the entry as they are.
+_NODE_AUDIT_FIELDS = (
+    "node_ref", "node_type", "name", "join_policy", "task_type", "function",
+    "function_version", "document_name", "document_max_bytes", "document_max_pages",
+    "target_workflow_id", "target_workflow_version", "review_role", "review_timeout",
+    "on_timeout", "review_areas", "review_sample_rate", "signature_meaning",
+)
+#: Node columns named in the entry only when set, never copied.
+_NODE_AUDIT_BY_NAME = ("description", "config", "context_requirements", "output_schema",
+                       "input_mapping", "output_mapping")
+
+
+def _plain(value):
+    """A JSON-safe copy of a column value: intervals as seconds, decimals as
+    numbers, UUIDs as text.
+
+    The forms `kernel/digest.py` uses: an export reads a timeout as a number,
+    not as Python's `str(timedelta)` ("2 days, 0:00:00"), and a sample rate as
+    0.1, not as the "0.100" a NUMERIC(4, 3) column hands back.
+    """
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, timedelta):
+        total = value.total_seconds()
+        return int(total) if total.is_integer() else total
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return str(value)
+
+
+def node_audit_payload(row) -> dict:
+    """The audit payload for one node row, as `insert_node` returns it."""
+    return {
+        **{name: _plain(row[name]) for name in _NODE_AUDIT_FIELDS},
+        "node_id": str(row["id"]),
+        "fields": sorted(name for name in _NODE_AUDIT_BY_NAME
+                         if row[name] not in (None, {}, [])),
+    }
+
+
+def connection_audit_payload(row, *, source_node_ref: str, target_node_ref: str) -> dict:
+    """The audit payload for one edge row, with the refs of its endpoints.
+
+    The condition is copied: a guard such as `{"op": "eq", "field": "risk",
+    "value": "high"}` is the edge's meaning, small, and written by a person
+    about the workflow, not about a case.
+    """
+    return {
+        "connection_id": str(row["id"]),
+        "source_node_ref": source_node_ref, "target_node_ref": target_node_ref,
+        "label": row["label"], "execution_mode": row["execution_mode"],
+        "loop_limit": row["loop_limit"], "condition": row["condition"],
+    }
 
 
 async def add_node(pool, caller: Caller, workflow_id: UUID, body: NodeCreate) -> WorkflowNode:
     author = await resolve_actor(pool, caller)
     require(author, "contributor")
     async with pool.acquire() as conn, conn.transaction():
-        await _require_draft(conn, workflow_id)
+        workflow = await _require_draft(conn, workflow_id)
         if await store.node_by_ref(conn, workflow_id, body.node_ref):
             raise InvalidNodeRef(body.node_ref)
-        return _node_out(await store.insert_node(conn, workflow_id, body))
+        row = await store.insert_node(conn, workflow_id, body)
+        await write_audit(
+            conn, action=ACTION_WORKFLOW_NODE_ADDED, actor_id=author.id,
+            target=target_ref("workflow", workflow_id),
+            payload={"version": workflow["version"], **node_audit_payload(row)},
+        )
+    return _node_out(row)
 
 
 async def add_connection(
@@ -356,7 +492,7 @@ async def add_connection(
     author = await resolve_actor(pool, caller)
     require(author, "contributor")
     async with pool.acquire() as conn, conn.transaction():
-        await _require_draft(conn, workflow_id)
+        workflow = await _require_draft(conn, workflow_id)
         source = await store.node_by_ref(conn, workflow_id, body.source_node_ref)
         target = await store.node_by_ref(conn, workflow_id, body.target_node_ref)
         if source is None or target is None:
@@ -364,16 +500,214 @@ async def add_connection(
         row = await store.insert_connection(
             conn, workflow_id, source_id=source["id"], target_id=target["id"], body=body
         )
+        await write_audit(
+            conn, action=ACTION_WORKFLOW_CONNECTION_ADDED, actor_id=author.id,
+            target=target_ref("workflow", workflow_id),
+            payload={"version": workflow["version"], **connection_audit_payload(
+                row, source_node_ref=body.source_node_ref,
+                target_node_ref=body.target_node_ref)},
+        )
     return _connection_out(row)
 
 
 async def remove_connection(pool, caller: Caller, workflow_id: UUID, connection_id: UUID) -> None:
+    """Take an edge out of a draft. The entry says which edge it was: an edge
+    that is gone has no row left to tell (CHY-285)."""
+    author = await resolve_actor(pool, caller)
+    require(author, "contributor")
+    async with pool.acquire() as conn, conn.transaction():
+        workflow = await _require_draft(conn, workflow_id)
+        gone = await store.delete_connection(conn, workflow_id, connection_id)
+        if gone is None:
+            raise ConnectionNotFound
+        await write_audit(
+            conn, action=ACTION_WORKFLOW_CONNECTION_REMOVED, actor_id=author.id,
+            target=target_ref("workflow", workflow_id),
+            payload={"version": workflow["version"], **connection_audit_payload(
+                gone, source_node_ref=gone["source_node_ref"],
+                target_node_ref=gone["target_node_ref"])},
+        )
+
+
+async def update_node(pool, caller: Caller, workflow_id: UUID, node_id: UUID,
+                      body: NodeUpdate) -> WorkflowNode:
+    """Replace a draft's node, ref excepted (CHY-291).
+
+    Without this a new version could only *add* to the graph it copied; the
+    reason for most new versions — another prompt, another schema, another
+    gate — needs an existing node to change. Draft only, like every other
+    graph change, and the trigger of 052 holds the same line in the database.
+
+    Audited with the fields that differ, never their values: the values are
+    the configuration, which a reader finds on the version itself.
+    """
     author = await resolve_actor(pool, caller)
     require(author, "contributor")
     async with pool.acquire() as conn, conn.transaction():
         await _require_draft(conn, workflow_id)
-        if (await store.delete_connection(conn, workflow_id, connection_id)) == "DELETE 0":
-            raise ConnectionNotFound
+        before = await store.node(conn, workflow_id, node_id)
+        if before is None:
+            raise NodeNotFound
+        after = await store.update_node(conn, workflow_id, node_id, body)
+        await write_audit(
+            conn, action=ACTION_WORKFLOW_NODE_CHANGED, actor_id=author.id,
+            target=target_ref("workflow", workflow_id),
+            payload={"node_ref": before["node_ref"], "node_id": str(node_id),
+                     "fields": definition.changed_fields(definition.node_content(before),
+                                                         definition.node_content(after))},
+        )
+    return _node_out(after)
+
+
+async def remove_node(pool, caller: Caller, workflow_id: UUID, node_id: UUID) -> None:
+    """Remove a node of a draft, and every edge into or out of it (CHY-291).
+
+    A draft is rebuilt freely and judged by the validator at activation
+    (decided by Thomas, 11.11.2026): a node whose removal takes the gate away
+    is a draft that cannot be released, not a graph that runs without one.
+    Released versions are frozen — here and by the trigger of 052 — so no
+    run ever loses a node it has executed.
+
+    The edges go in the same transaction, and before the node: the foreign
+    keys would refuse the other order. The audit entry names them by the refs
+    of their ends, so a reader sees what the graph lost without the ids.
+    """
+    author = await resolve_actor(pool, caller)
+    require(author, "contributor")
+    async with pool.acquire() as conn, conn.transaction():
+        await _require_draft(conn, workflow_id)
+        node = await store.node(conn, workflow_id, node_id)
+        if node is None:
+            raise NodeNotFound
+        refs = {row["id"]: row["node_ref"] for row in await store.nodes(conn, workflow_id)}
+        removed_edges = await store.delete_edges_of_node(conn, workflow_id, node_id)
+        await store.delete_node(conn, workflow_id, node_id)
+        await write_audit(
+            conn, action=ACTION_WORKFLOW_NODE_REMOVED, actor_id=author.id,
+            target=target_ref("workflow", workflow_id),
+            payload={"node_ref": node["node_ref"], "node_type": node["node_type"],
+                     "node_id": str(node_id),
+                     "connections_removed": [
+                         {"source_node_ref": refs[edge["source_node_id"]],
+                          "target_node_ref": refs[edge["target_node_id"]]}
+                         for edge in removed_edges]},
+        )
+
+
+# ── versions (CHY-291) ────────────────────────────────────────────────────────
+
+async def create_version(pool, caller: Caller, workflow_id: UUID,
+                         body: WorkflowVersionCreate) -> WorkflowDefinition:
+    """The next version of a workflow: a draft that copies a released version.
+
+    The whole graph comes along — every column of every node, every edge with
+    its guard and limit — because a new version that started empty would be a
+    new workflow, and the point of a version is that it differs from the last
+    one by what the author changed and nothing else.
+
+    From a released version only: a draft is edited, not copied. One draft per
+    line: the next number is taken at creation, and two drafts released in the
+    other order would leave `superseded_by_version` pointing downwards. The
+    line is locked for the transaction so two requests cannot both take the
+    same number; the unique indexes of 052 are the last wall behind that.
+
+    The source may be the active version or a retired one — the second is how
+    a version is reinstated: as a new version, validated and released like any.
+
+    The reason goes into the audit log, which is kept for good, so it is read
+    with the shipped redaction rules before anything is read or written and
+    refused where they find an identifier (`ReasonCarriesIdentifiers`, the
+    check of CHY-279). A name nobody lists they do not find (CHY-235).
+
+    **In GxP mode the reason is required (CHY-283).** A new version is where a
+    change to a released workflow begins, and "what is to change" is the
+    reason Annex 11 §9 asks for; the scope is the source version's.
+    """
+    refuse_identifiers_in(body.reason)
+    author = await resolve_actor(pool, caller)
+    require(author, "contributor")
+    async with pool.acquire() as conn, conn.transaction():
+        # The line first, then the row: one lock order for every writer of a
+        # line (store.lock_line_of), or a new version and an activation deadlock.
+        line = await store.lock_line_of(conn, workflow_id)
+        source = await store.lock_workflow(conn, workflow_id)
+        if source is None:
+            raise WorkflowNotFound
+        if source["status"] == EDITABLE_STATUS:
+            raise WorkflowVersionSourceIsDraft(source["version"])
+        await gxp_mode.require_reason(conn, source["scope_id"], body.reason,
+                                      what="a new version of a workflow")
+        for row in line:
+            if row["status"] == EDITABLE_STATUS:
+                raise WorkflowVersionInProgress(row["version"], row["id"])
+        version = max((row["version"] for row in line), default=source["version"]) + 1
+        row = await store.insert_version(conn, source["id"], version=version, created_by=author.id)
+        nodes, edges = await store.copy_graph(conn, source["id"], row["id"])
+        # One entry for the copy. Not one per node: the nodes are what the
+        # source already had, and the entries for changes to the draft come
+        # from editing it (CHY-285).
+        await write_audit(
+            conn, action=ACTION_WORKFLOW_VERSION_CREATED, actor_id=author.id,
+            target=target_ref("workflow", row["id"]),
+            payload={"lineage_id": str(source["lineage_id"]),
+                     "from_workflow_id": str(source["id"]), "from_version": source["version"],
+                     "to_version": version, "nodes": len(nodes), "connections": len(edges),
+                     "reason": body.reason},
+        )
+    return _definition_out(row, nodes, edges)
+
+
+async def list_versions(pool, caller: Caller, workflow_id: UUID) -> WorkflowVersionsOut:
+    """Every version of the workflow this version belongs to, oldest first."""
+    require(await resolve_actor(pool, caller), "consumer")
+    row = await store.workflow(pool, workflow_id)
+    if row is None:
+        raise WorkflowNotFound
+    rows = await store.lineage(pool, row["lineage_id"])
+    return WorkflowVersionsOut(lineage_id=row["lineage_id"],
+                               items=[_definition_out(r) for r in rows], total=len(rows))
+
+
+async def _canonical(conn_or_pool, definition_row) -> dict:
+    """The stored definition in the form the digest and the comparison work on."""
+    return definition.canonical_definition(
+        definition_row,
+        await store.nodes(conn_or_pool, definition_row["id"]),
+        await store.connections(conn_or_pool, definition_row["id"]),
+    )
+
+
+async def compare_versions(pool, caller: Caller, workflow_id: UUID,
+                           other_id: UUID) -> WorkflowComparisonOut:
+    """What differs between two versions, by node_ref (CHY-291).
+
+    Any two definitions, not only two of one line: the answer says whether they
+    share a line, and a reviewer comparing a copy with its original in another
+    scope has a legitimate question too. Both digests are the ones
+    `workflow.activated` carries, so `identical` means what the audit means.
+    """
+    require(await resolve_actor(pool, caller), "consumer")
+    row = await store.workflow(pool, workflow_id)
+    if row is None:
+        raise WorkflowNotFound
+    other = await store.workflow(pool, other_id)
+    if other is None:
+        raise ComparedWorkflowNotFound(other_id)
+    form, other_form = await _canonical(pool, row), await _canonical(pool, other)
+    this_digest = definition.definition_digest(form)
+    other_digest = definition.definition_digest(other_form)
+    own = definition.DEFINITION_FIELDS
+    return WorkflowComparisonOut(
+        workflow_id=row["id"], other_workflow_id=other["id"],
+        version=row["version"], other_version=other["version"],
+        same_lineage=row["lineage_id"] == other["lineage_id"],
+        definition_digest=this_digest, other_definition_digest=other_digest,
+        identical=this_digest == other_digest,
+        definition_fields=definition.changed_fields(
+            {key: form[key] for key in own}, {key: other_form[key] for key in own}),
+        nodes=definition.compare_nodes(form, other_form),
+        connections=definition.compare_connections(form, other_form),
+    )
 
 
 # ── validation and activation ─────────────────────────────────────────────────
@@ -395,20 +729,27 @@ async def validate_workflow(pool, caller: Caller, workflow_id: UUID, *,
         raise WorkflowNotFound
 
     violations = await _violations(pool, workflow_id, limits)
+    # Warnings are told while somebody is building, not only at release
+    # (CHY-325): a join that may never fire fails runs, not activation.
+    warnings = analysis.join_warnings(await _load_graph(pool, workflow_id))
     return ValidationOut(
         workflow_id=workflow_id,
         valid=not violations,
         violations=[ViolationOut(**v.__dict__) for v in violations],
+        warnings=[ViolationOut(**w.__dict__) for w in warnings],
     )
 
 
-async def _violations(conn_or_pool, workflow_id: UUID,
-                      limits: DocumentLimits) -> list[analysis.Violation]:
+async def _violations(conn_or_pool, workflow_id: UUID, limits: DocumentLimits, *,
+                      gxp_mode: bool | None = None) -> list[analysis.Violation]:
     """Everything wrong with this graph, in-workflow rules and the call graph.
 
     The cycle check is separate in `graph.py` because it needs a second query;
     it is joined back here, where reading is allowed, so that a caller asking
     "is this workflow releasable" gets one answer rather than two.
+
+    `gxp_mode` is the scope's mode where the caller has read it already — the
+    activation, for its four eyes; otherwise it is read when a rule needs it.
     """
     graph = await _load_graph(conn_or_pool, workflow_id)
     violations = analysis.validate(graph)
@@ -450,6 +791,8 @@ async def _violations(conn_or_pool, workflow_id: UUID,
                 ))
             if row["id"] in document:
                 violations += _above_ceiling(row, document[row["id"]], limits)
+        violations += await _meaning_violations(conn_or_pool, workflow_id, graph, rows,
+                                                gxp_mode=gxp_mode)
 
     calls: dict[UUID, set[UUID]] = {}
     for row in await store.sub_workflow_calls(conn_or_pool):
@@ -460,6 +803,32 @@ async def _violations(conn_or_pool, workflow_id: UUID,
             message=SubWorkflowCycle(cycle).args[0],
         ))
     return violations
+
+
+async def _meaning_violations(conn_or_pool, workflow_id: UUID, graph, rows, *,
+                              gxp_mode: bool | None) -> list[analysis.Violation]:
+    """In GxP mode every gate fixes the meaning of a signature (CHY-281, E6).
+
+    Refused at activation so the gap shows while somebody looks at the
+    workflow, not when a person tries to sign. Asked of every gate, a sample
+    gate included: the minimum of its scope can raise it to one that waits for
+    a decision (CHY-223). The decision refuses the same gap again
+    (GateMeaningMissing), for a version released before its scope went into
+    GxP mode.
+    """
+    without = [graph.ref(row["id"]) for row in rows
+               if row["id"] in {gate.id for gate in graph.of_type("human_review")}
+               and row.get("signature_meaning") is None]
+    if not without:
+        return []
+    if gxp_mode is None:
+        definition = await store.workflow(conn_or_pool, workflow_id)
+        gxp_mode = await store.gxp_mode(conn_or_pool, definition["scope_id"])
+    if not gxp_mode:
+        return []
+    return [analysis.Violation(rule="gate_without_signature_meaning",
+                               message=GateMeaningMissing(ref).args[0], node_ref=ref)
+            for ref in sorted(without)]
 
 
 def _escalation_edges(graph, node_id: UUID) -> frozenset[UUID]:
@@ -686,50 +1055,144 @@ async def set_workflow_status(
     which is the change `WorkflowNotEditable` exists to refuse. Until
     2026-11-07 the transition was accepted; the contract fuzzer reopened an
     active workflow and then failed to delete an edge its runs had counted.
-    A released workflow changes by a new version (CHY-127).
+    A released workflow changes by a new version (`create_version`).
+
+    **Activating a version retires the active one of its line (CHY-291, E9,
+    decided 11.11.2026).** In the same transaction, before the new one becomes
+    active — the unique index allows one active version per line and is checked
+    per statement — and audited twice: the retired version's entry names what
+    superseded it, the activated version's entry names what it supersedes.
+    Running runs are not touched: each run pins the version row it started on.
+
+    **A retired version does not return to active** (`WorkflowVersionRetired`):
+    reinstating is a new version made from it. The trigger of 052 refuses the
+    transition as well; the service answers first, with a sentence.
+
+    The entry `workflow.activated` carries the **SHA-256 of the canonical
+    definition** (`definition.py`, `kernel/digest.py`): the evidence that what
+    runs is what was validated. Whoever asks later recomputes it from the rows.
+
+    **In GxP mode a second person releases (CHY-338).** Whoever created the
+    version or changed its graph as a draft does not activate it, and neither
+    does an admin (`decider.judge_release`). Outside GxP mode the activation is
+    what it was, and the entry says whether an author released their own
+    version (`self_approved`).
     """
     performer = await resolve_actor(pool, caller)
     require(performer, "reviewer")
+    # Releasing a change is a person's answer (decided by Thomas, 12.11.2026);
+    # retiring a version without a successor stays open to automation.
+    if body.status == "active" and performer.is_service_account:
+        raise ServiceAccountMayNotActivate
 
     async with pool.acquire() as conn, conn.transaction():
+        # The line first, then the row — the lock order of create_version.
+        await store.lock_line_of(conn, workflow_id)
         current = await store.lock_workflow(conn, workflow_id)
         if current is None:
             raise WorkflowNotFound
         if body.status == EDITABLE_STATUS and current["status"] != EDITABLE_STATUS:
             raise WorkflowNotEditable(current["status"])
 
-        if body.status == "active":
-            violations = await _violations(conn, workflow_id, limits)
-            if violations:
-                raise WorkflowInvalid(violations)
-            # Art. 26(6) AI Act (CHY-266): a high-risk workflow — or one nobody
-            # classified, which counts as high (ADR-050) — goes live only where
-            # its trace and content are kept six months.
-            if current["risk_class"] in (None, "high"):
-                await retention.require_high_risk_periods(conn, current["scope_id"])
+        if body.status != "active":
+            row = await store.set_status(conn, workflow_id, body.status)
+            await write_audit(
+                conn, action=ACTION_WORKFLOW_DEPRECATED, actor_id=performer.id,
+                target=target_ref("workflow", workflow_id),
+                payload={"from_status": current["status"], "to_status": body.status,
+                         "version": current["version"],
+                         "lineage_id": str(current["lineage_id"])},
+            )
+            return _definition_out(row)
 
+        if current["status"] == "deprecated":
+            raise WorkflowVersionRetired(current["version"])
+        # Four eyes on the release (CHY-338), before anything about the graph
+        # is said: whoever may not release learns that first, as at a gate. A
+        # retired version first, though — nobody releases it, and its sentence
+        # (make a new version) is the one that helps.
+        # One reading of the mode for both rules that ask it (CHY-338, CHY-281).
+        gxp_mode = await store.gxp_mode(conn, current["scope_id"])
+        self_approved = await _release_judged(conn, performer, current, gxp_mode=gxp_mode)
+        violations = await _violations(conn, workflow_id, limits, gxp_mode=gxp_mode)
+        if violations:
+            raise WorkflowInvalid(violations)
+        # Art. 26(6) AI Act (CHY-266): a high-risk workflow — or one nobody
+        # classified, which counts as high (ADR-050) — goes live only where
+        # its trace and content are kept six months.
+        if current["risk_class"] in (None, "high"):
+            await retention.require_high_risk_periods(conn, current["scope_id"])
+        # GxP mode (CHY-302, E3): whatever the risk class, a workflow goes
+        # live there only once somebody has set how long its runs' content is
+        # kept — the reasons given at its gates are part of it (CHY-283).
+        await retention.require_gxp_periods(conn, current["scope_id"])
+
+        definition_digest = definition.definition_digest(await _canonical(conn, current))
+        # What the person releasing was warned about goes on record with the
+        # release (CHY-325): a run that later fails at such a join can be
+        # traced to a shape that was known when the version went live.
+        warnings = analysis.join_warnings(await _load_graph(conn, workflow_id))
+        predecessor = await _retire_predecessor(conn, performer.id, current)
         row = await store.set_status(conn, workflow_id, body.status)
         await write_audit(
-            conn,
-            action=(ACTION_WORKFLOW_ACTIVATED if body.status == "active"
-                    else ACTION_WORKFLOW_DEPRECATED),
-            actor_id=performer.id,
+            conn, action=ACTION_WORKFLOW_ACTIVATED, actor_id=performer.id,
             target=target_ref("workflow", workflow_id),
             payload={"from_status": current["status"], "to_status": body.status,
-                     "version": current["version"]},
+                     "version": current["version"],
+                     "lineage_id": str(current["lineage_id"]),
+                     "supersedes_version": None if predecessor is None else predecessor["version"],
+                     "definition_digest": definition_digest,
+                     "digest_algorithm": digest.ALGORITHM,
+                     "warnings": [{"rule": w.rule, "node_ref": w.node_ref} for w in warnings],
+                     # The check of CHY-338, in every entry: True, False or
+                     # None ("not established"), as at the gate (CHY-275).
+                     "self_approved": self_approved},
         )
     return _definition_out(row)
 
+
+async def _release_judged(conn, performer, current, *, gxp_mode: bool) -> bool | None:
+    """Who wrote this version, and may `performer` release it (CHY-338)?
+
+    Read in the activating transaction, on the locked row: the graph of a draft
+    is changed only under the same row lock (`_require_draft`), so no author
+    can join between this read and the activation. The mode is the scope's
+    at this moment, like a gate's (E5), read once by the caller.
+    """
+    authors = decider.authors_of(
+        await entries_for(conn, target_ref("workflow", current["id"]),
+                          decider.AUTHORING_ACTIONS),
+        created_by=current["created_by"])
+    return decider.judge_release(performer, authors=authors, gxp_mode=gxp_mode)
+
+
+async def _retire_predecessor(conn, performer_id: UUID, successor):
+    """The active version of the line steps down for `successor` (E9).
+
+    The line is locked as a whole, so a second activation waits here and then
+    finds the successor active. At most one version is active per line (052),
+    so `active` holds at most one row besides the successor itself.
+    """
+    line = await store.lock_lineage(conn, successor["lineage_id"])
+    active = [row for row in line
+              if row["status"] == "active" and row["id"] != successor["id"]]
+    if not active:
+        return None
+    predecessor = active[0]
+    retired = await store.retire_superseded(conn, predecessor["id"],
+                                            by_version=successor["version"])
+    await write_audit(
+        conn, action=ACTION_WORKFLOW_DEPRECATED, actor_id=performer_id,
+        target=target_ref("workflow", predecessor["id"]),
+        payload={"from_status": "active", "to_status": "deprecated",
+                 "version": predecessor["version"],
+                 "lineage_id": str(successor["lineage_id"]),
+                 "superseded_by_version": successor["version"],
+                 "superseded_by": str(successor["id"])},
+    )
+    return retired
+
 # ── running a workflow (CHY-127) ──────────────────────────────────────────────
-
-#: How many rounds one `advance` will take before giving up.
-#:
-#: loop_limit already bounds a well-formed graph, so reaching this means a bug
-#: in the state machine rather than a runaway workflow — and a bug that spins
-#: is worse than one that stops. Named rather than inlined so the number is
-#: arguable instead of magic.
-MAX_ROUNDS = 200
-
 
 @dataclass(frozen=True)
 class Advance:
@@ -738,6 +1201,10 @@ class Advance:
     run: WorkflowRunOut
     rounds: int
     executed: tuple[str, ...] = ()
+    #: Set by `record_oversight` alone: whoever started the run approved its
+    #: result, outside GxP mode (CHY-275, E4). The transport answers it with
+    #: the `Cohereny-Notice` header.
+    self_approved: bool = False
 
 
 @dataclass(frozen=True)
@@ -1004,6 +1471,24 @@ def _with_placeholders(run_input: Mapping, policy: RedactionPolicy) -> tuple[dic
     return stored, mapping, redaction.counts
 
 
+async def _require_reason_in_gxp_mode(conn, run_row, reason: str | None, *,
+                                      what: str) -> None:
+    """In GxP mode a decision about a run is refused without a reason (CHY-283).
+
+    The mode is the scope's of the run's workflow, read now: a run that
+    reached its gate before the scope was switched on is decided under the
+    rule all the same (E5).
+
+    The reason stays where it was — with the run, as content, with the run's
+    placeholders, cleared when the content period ends. That is the decision
+    of 11.11.2026 (E3): not a copy in a log kept for good, but a content
+    period somebody set (CHY-302). The audit entry says that a reason was
+    given, and names the row that holds it.
+    """
+    definition = await store.workflow(conn, run_row["workflow_id"])
+    await gxp_mode.require_reason(conn, definition["scope_id"], reason, what=what)
+
+
 async def _reason_with_placeholders(conn, run_row, reason: str | None,
                                     placeholders: Placeholders) -> str | None:
     """A reason as it is stored -- given at the gate or when stopping the run
@@ -1097,29 +1582,53 @@ async def advance_run(pool, run_id: UUID, *, registry: ExecutorRegistry,
 
     `keys` open the run's placeholder mapping (CHY-234). Only a run without one
     — started before migration 036 — advances without them.
+
+    How many rounds one advance may take follows from the definition
+    (`runner.round_limit`, ADR-026). A run that still has work after them is
+    ended as `failed` and the error raised (CHY-327): a bug that spins is worse
+    than one that stops, and one that stops with the run at `running` leaves
+    nothing that would ever end it.
     """
     executed: list[str] = []
+    limit: int | None = None
 
-    for round_number in range(1, MAX_ROUNDS + 1):
+    for round_number in itertools.count(1):
         async with pool.acquire() as conn, conn.transaction():
             run_row = await store.lock_run(conn, run_id)
             if run_row is None:
                 raise RunNotFound
-            if run_row["status"] in _TERMINAL_RUN_STATES:
-                return Advance(_run_out(run_row), round_number - 1, tuple(executed))
-            if run_row["status"] == AWAITING_DOCUMENTS:
-                # Not started yet, and not by this: a run starts with its last
-                # document (`receive_document`). Planning here would run the
-                # steps that need no document while the others wait.
+            # Over, or not started yet and not by this: a run waiting for its
+            # documents starts with the last one (`receive_document`). Planning
+            # here would run the steps that need no document while the others
+            # wait. One test for both since CHY-327, to keep this function
+            # within the complexity limit the round limit added to.
+            if run_row["status"] in _TERMINAL_RUN_STATES | {AWAITING_DOCUMENTS}:
                 return Advance(_run_out(run_row), round_number - 1, tuple(executed))
 
             graph = await _load_graph(conn, run_row["workflow_id"])
+            # Once: the run is pinned to its version, its graph does not change.
+            limit = limit or runner.round_limit(graph)
             state = await _load_state(conn, run_id)
             decision = runner.plan(graph, state)
 
-            if decision.outcome is runner.Outcome.COMPLETE:
-                row = await store.set_run_status(conn, run_id, "complete", result={})
+            if decision.outcome in (runner.Outcome.COMPLETE, runner.Outcome.FAILED):
+                row = await _end_as_planned(conn, graph, run_row, decision)
                 return Advance(_run_out(row), round_number - 1, tuple(executed))
+
+            if decision.outcome is runner.Outcome.RUN and not decision.steps:
+                # RUN with nothing to start: work is in flight that this call
+                # did not launch. Returning rather than spinning — whoever owns
+                # that node will advance the run when it finishes. Before the
+                # limit: this round claims nothing, so it cannot exceed it.
+                return Advance(_run_out(run_row), round_number - 1, tuple(executed))
+
+            if round_number > limit:
+                # Ended here, under the run's lock and before the raise, so the
+                # transaction commits it (CHY-327, R2-05). No node is at fault:
+                # every one claimed so far has been recorded.
+                await _fail_run(conn, run_row, str(RunDidNotSettle(run_id, limit)),
+                                node_ref=None, cause="did_not_settle")
+                break
 
             if decision.outcome is runner.Outcome.AWAIT_REVIEW:
                 # The gate is claimed like any other node, and that is not
@@ -1135,12 +1644,6 @@ async def advance_run(pool, run_id: UUID, *, registry: ExecutorRegistry,
                 # Every gate reached was `sample`: passed, and the run goes on.
                 continue
 
-            if not decision.steps:
-                # RUN with nothing to start: work is in flight that this call
-                # did not launch. Returning rather than spinning — whoever owns
-                # that node will advance the run when it finishes.
-                return Advance(_run_out(run_row), round_number - 1, tuple(executed))
-
             run_mapping = _opened(await store.pii_mapping(conn, run_id), run_id, keys)
             claimed = await _claim(conn, graph, run_row, decision.steps, run_mapping=run_mapping)
 
@@ -1153,7 +1656,22 @@ async def advance_run(pool, run_id: UUID, *, registry: ExecutorRegistry,
                 registry=registry, keys=keys,
             )
 
-    raise RunDidNotSettle(run_id, MAX_ROUNDS)
+    raise RunDidNotSettle(run_id, limit)
+
+
+async def _end_as_planned(conn, graph, run_row, decision: runner.Plan):
+    """End a run the plan says is over: `complete`, or `failed` when tokens
+    are left at a join that cannot fire (CHY-325, R2-01).
+
+    The second is not a `complete` with a remark: the run did not reach what
+    follows the join, a gate among it, and `complete` would say it had. One
+    helper for both so that `advance_run` keeps a single test for "over".
+    """
+    if decision.outcome is runner.Outcome.COMPLETE:
+        return await _complete_run(conn, run_row)
+    stranded = [graph.ref(n) for n in decision.stranded]
+    return await _fail_run(conn, run_row, decision.reason, node_ref=stranded[0],
+                           cause="join_never_ready", waiting=stranded)
 
 
 async def _at_gates(conn, graph, run_row, steps) -> bool:
@@ -1293,8 +1811,16 @@ async def _execute_and_record(
         # edges are judged, so a guard can read what was checked (CHY-175).
         if claim.output_schema is not None:
             result = output_schema.checked(result, claim.output_schema, node.node_ref)
+        # inf and nan fail the node with a named reason, before a guard reads
+        # them and before the database refuses them (CHY-327, R2-07).
+        result = execution.finite(result, node.node_ref)
+        # Inside this `try`, not after it (CHY-327, R2-04): judging the edges
+        # happens after the claim like everything else here, and an evaluator
+        # that raised between the two blocks left the run at `running`.
+        conditions = await _judged(job, registry, result)
     except OrchestrationError as exc:
-        await _record_failure(pool, run_id, claim.execution_id, str(exc))
+        await _record_failure(pool, run_id, claim.execution_id, str(exc),
+                              node_ref=node.node_ref)
         return
     except Exception as exc:
         # Not an expected failure, so it is raised again — a bug has to stay
@@ -1303,25 +1829,9 @@ async def _execute_and_record(
         # here left the run and the execution at `running` for good: no
         # status, no message, and nothing that would ever advance it (CHY-145,
         # shown with a ModelRefused from an llm_call before the fix).
-        #
-        # The run keeps the type and the request's id, not the message: a
-        # library's message can name an address or a value, and the run is
-        # read by everyone who may read the run. The traceback is written to
-        # the application log by whoever catches the raise below (CHY-97).
-        await _record_failure(
-            pool, run_id, claim.execution_id,
-            current_call.with_reference(
-                f"unexpected error ({type(exc).__name__}), details in the application log"
-            ),
-        )
+        await _record_failure(pool, run_id, claim.execution_id, _unexpected(exc),
+                              node_ref=node.node_ref)
         raise
-
-    conditions = {}
-    for edge in job.graph.successors(node.id):
-        if edge.has_condition:
-            conditions[edge.id] = await registry.evaluate_condition(
-                edge.id, edge.condition, result
-            )
 
     try:
         await _record(pool, job, result, conditions, keys=keys)
@@ -1329,9 +1839,38 @@ async def _execute_and_record(
         # Written down before it is raised, as for an executor's exception: a
         # mapping that does not open must not leave the run at `running`.
         await _record_failure(
-            pool, run_id, claim.execution_id, f"{type(exc).__name__}: {exc}"
+            pool, run_id, claim.execution_id, f"{type(exc).__name__}: {exc}",
+            node_ref=node.node_ref,
         )
         raise
+    except Exception as exc:
+        # Anything else recording raises, the same way (CHY-327, R2-07): the
+        # database refusing the output was the case found. `_record`'s
+        # transaction is rolled back by then, so the failure is written in a
+        # new one — and if the database is gone altogether, that raises too,
+        # which is the case of CHY-326 and not one this can mend.
+        await _record_failure(pool, run_id, claim.execution_id, _unexpected(exc),
+                              node_ref=node.node_ref)
+        raise
+
+
+async def _judged(job: _Job, registry: ExecutorRegistry, result: NodeResult) -> dict:
+    """Whether each guarded outgoing edge of the node holds for its result."""
+    judged = {}
+    for edge in job.graph.successors(job.node.id):
+        if edge.has_condition:
+            judged[edge.id] = await registry.evaluate_condition(edge.id, edge.condition, result)
+    return judged
+
+
+def _unexpected(exc: Exception) -> str:
+    """What a run keeps of an exception nobody expected: its type and the
+    request's id, not its message. A library's message can name an address or
+    a value, and the run is read by everyone who may read the run. The
+    traceback is written to the application log by whoever catches the raise
+    that follows (CHY-97)."""
+    return current_call.with_reference(
+        f"unexpected error ({type(exc).__name__}), details in the application log")
 
 
 async def _record(pool, job: _Job, result: NodeResult, conditions: dict, *,
@@ -1342,10 +1881,15 @@ async def _record(pool, job: _Job, result: NodeResult, conditions: dict, *,
     may have stopped the run while this node was working (CHY-200). Its result
     is then dropped — the execution stays `cancelled`, the run stays stopped,
     and nothing it produced moves the run on.
+
+    The same holds when the run was given up for dead (CHY-326): `cc runs
+    reap` ended the execution as `failed`, and an answer arriving after that
+    is dropped rather than written over the end.
     """
     node, claim, run_id = job.node, job.claim, job.run_row["id"]
     async with pool.acquire() as conn, conn.transaction():
-        if await _stopped_meanwhile(conn, run_id):
+        run_row = await _locked_unless_stopped(conn, run_id, claim.execution_id)
+        if run_row is None:
             return
         output = await _merged_output(conn, run_id, claim, result, keys)
         state = await _load_state(conn, run_id)
@@ -1355,7 +1899,8 @@ async def _record(pool, job: _Job, result: NodeResult, conditions: dict, *,
         )
         await _record_exhausted(conn, job.graph, run_id, node.id, firing)
         if firing.failure:
-            await store.set_run_status(conn, run_id, "failed", error=firing.failure)
+            await _fail_run(conn, run_row, firing.failure,
+                            node_ref=node.node_ref, cause="no_way_on")
             return
         await store.record_traversals(conn, run_id, list(firing.taken))
 
@@ -1386,24 +1931,112 @@ async def _record_exhausted(conn, graph: analysis.Graph, run_id: UUID, node_id: 
         )
 
 
-async def _record_failure(pool, run_id: UUID, execution_id: UUID, message: str) -> None:
+async def _record_failure(pool, run_id: UUID, execution_id: UUID, message: str, *,
+                          node_ref: str) -> None:
     """End a claimed execution and its run as failed, saying why — unless a
-    person stopped the run meanwhile (CHY-200): then both stay `cancelled`."""
+    person stopped the run meanwhile (CHY-200): then both stay `cancelled`; or
+    the reaper ended it (CHY-326): then it has failed once, and stays so."""
     async with pool.acquire() as conn, conn.transaction():
-        if await _stopped_meanwhile(conn, run_id):
+        run_row = await _locked_unless_stopped(conn, run_id, execution_id)
+        if run_row is None:
             return
         await store.fail_execution(conn, execution_id, message)
-        await store.set_run_status(conn, run_id, "failed", error=message)
+        await _fail_run(conn, run_row, message, node_ref=node_ref, cause="node_failed")
 
 
-async def _stopped_meanwhile(conn, run_id: UUID) -> bool:
-    """Lock the run; True if a person stopped it while a node was working.
+async def _locked_unless_stopped(conn, run_id: UUID, execution_id: UUID):
+    """Lock the run and return its row; None if a person stopped it while a
+    node was working, if it is gone, or if somebody else ended this node's
+    execution meanwhile.
+
+    The last is the reaper's case (CHY-326): a process that took longer than
+    `IN_FLIGHT_LIMIT` was given up for dead, its execution and its run ended
+    as `failed`. Asked of the execution, not of the run: after a sibling of
+    the same round failed the run, this node's result is still recorded, as
+    it was before — only an execution that is no longer `running` has an end
+    a late answer must not overwrite.
 
     The lock comes before the mapping's, as everywhere: run first, then
     mapping, so two writers never wait on each other in opposite order.
     """
     run_row = await store.lock_run(conn, run_id)
-    return run_row is None or run_row["status"] == CANCELLED
+    if run_row is None or run_row["status"] == CANCELLED:
+        return None
+    if not await store.execution_running(conn, execution_id):
+        return None
+    return run_row
+
+
+async def _complete_run(conn, run_row):
+    """The engine ends a run as `complete`, and says so in the log (CHY-285)."""
+    row = await _end_run(conn, run_row["id"], "complete", result={})
+    await _run_ended(conn, run_row, ACTION_RUN_COMPLETED, {})
+    return row
+
+
+async def _fail_run(conn, run_row, error: str, *, node_ref: str | None, cause: str,
+                    **detail):
+    """The engine ends a run as `failed`, and says so in the log (CHY-285).
+
+    The one place for every failure the engine brings about, so a new way for
+    a run to fail cannot forget its entry. The entry names the node where it
+    happened and why in one word — `node_failed` (an executor raised),
+    `no_way_on` (no edge could be taken after a node or a gate),
+    `did_not_settle` (the round limit, no node at fault, CHY-327),
+    `process_lost` (no sign of life past the limit, CHY-326),
+    `join_never_ready` (tokens left at a join that cannot fire, CHY-325) — never the
+    error text, which may carry what a library or a model wrote. `detail`
+    adds what a cause has to say beyond that. Ends a person
+    brings about — cancelled, rejected — and ends by time — expired — write
+    their own entries where they happen. Returns the ended run's row.
+    """
+    row = await _end_run(conn, run_row["id"], "failed", error=error)
+    await _run_ended(conn, run_row, ACTION_RUN_FAILED,
+                     {"node_ref": node_ref, "cause": cause, **detail})
+    return row
+
+
+async def _run_ended(conn, run_row, action: str, detail: dict) -> None:
+    """The entry of an end by the engine's hand: the state the run came from,
+    its workflow version, and what the end says about itself. No actor: no
+    person acted."""
+    await write_audit(
+        conn, action=action, actor_id=None, target=target_ref("workflow_run", run_row["id"]),
+        payload={"from_status": run_row["status"],
+                 "workflow_version": run_row["workflow_version"], **detail},
+    )
+
+
+async def _end_run(conn, run_id: UUID, status: str, *, result: dict | None = None,
+                   error: str | None = None):
+    """The one way a run reaches an end: its status, then its seal (CHY-290).
+
+    Every end comes through here — complete and failed by the engine, rejected
+    at a gate, cancelled by a person, expired by time — so a new way for a run
+    to end cannot forget its seal; tests/test_run_seal.py holds that no end is
+    set past it. The seal is taken after the status and before the entry that
+    says how the run ended, in the same transaction: what it covers is what the
+    transaction commits.
+    """
+    row = await store.set_run_status(conn, run_id, status, result=result, error=error)
+    await _seal_run(conn, run_id, status)
+    return row
+
+
+async def _seal_run(conn, run_id: UUID, status: str) -> None:
+    """Write the checksums of the run's record into the log (`workflow.run_sealed`).
+
+    The log is chained (migration 055), so the checksums cannot change unseen;
+    the rows they cover stay writable for the purge, and `cc verify` compares
+    the two (`check_run_seals`). No actor: the seal is the end's, whoever
+    brought it about. Never content — contexts/orchestration/seal.py.
+    """
+    record = await store.run_record(conn, run_id)
+    await write_audit(
+        conn, action=ACTION_RUN_SEALED, actor_id=None,
+        target=target_ref("workflow_run", run_id),
+        payload=seal.seal(record).payload(status),
+    )
 
 
 async def start_workflow_run(
@@ -1650,8 +2283,11 @@ async def run_nodes(pool, caller: Caller, run_id: UUID) -> RunNodesOut:
         graph = await _load_graph(conn, row["workflow_id"])
         counted = {r["connection_id"]: r["traversals"]
                    for r in await store.traversals(conn, run_id)}
+        signed: dict[UUID, list[GateSignatureOut]] = {}
+        for vote in await store.gate_signatures(conn, run_id):
+            signed.setdefault(vote["execution_id"], []).append(_signature_out(vote))
     return RunNodesOut(run_id=run_id, status=row["status"],
-                       nodes=[_execution_out(r) for r in history],
+                       nodes=[_execution_out(r, signed) for r in history],
                        exhausted_loops=_exhausted_loops(graph, counted))
 
 
@@ -1668,11 +2304,54 @@ def _exhausted_loops(graph: analysis.Graph, counted: dict[UUID, int]) -> list[Ex
             if e.loop_limit is not None and counted.get(e.id, 0) >= e.loop_limit]
 
 
-def _execution_out(row) -> NodeExecutionOut:
+def _execution_out(row, signed: Mapping[UUID, list[GateSignatureOut]] | None = None,
+                   ) -> NodeExecutionOut:
+    """One pass as a reader sees it; at a gate, with what is decided on.
+
+    At a `human_review` gate the input the run stored when it reached it, its
+    checksum — what a decision sends back as `content_sha256` — and, where
+    `signed` is given, the decisions cast there (CHY-281, CHY-282). The input
+    is gone once the run's content is purged, and so is its checksum.
+    """
     d = dict(row)
+    execution_id = d.pop("id")
+    stored_input = d.pop("input_data")
     output = d.pop("output_data")
     d["output"] = json.loads(output) if isinstance(output, str) else output
+    if d["node_type"] == "human_review":
+        gate_input = None if stored_input is None else _as_mapping(stored_input)
+        d["input"] = gate_input
+        d["input_sha256"] = (None if gate_input is None
+                             else signatures.content_checksum(gate_input))
+        if signed is not None:
+            d["signatures"] = signed.get(execution_id, [])
     return NodeExecutionOut(**d)
+
+
+def _signature_out(vote) -> GateSignatureOut:
+    """A vote as it reads now: against the gate's input as it is stored now.
+
+    The state is computed on every reading, never stored — a stored "valid"
+    would be the one thing a changed input does not change (kernel/signatures.py).
+    """
+    gate_input = None if vote["input_data"] is None else _as_mapping(vote["input_data"])
+    state = signatures.content_state(vote["content_sha256"], gate_input,
+                                     content_purged=vote["content_purged"])
+    return GateSignatureOut(
+        actor_id=vote["actor_id"], decision=vote["decision"], reason=vote["reason"],
+        area=vote["area"], cast_at=vote["cast_at"], meaning=vote["meaning"],
+        is_electronic_signature=vote["is_electronic_signature"],
+        signer_name=vote["signer_name"], signer_username=vote["signer_username"],
+        signer_role=vote["signer_role"], content_sha256=vote["content_sha256"],
+        content_state=state,
+        signed=signatures.counts_as_signed(
+            is_electronic_signature=vote["is_electronic_signature"], state=state),
+        signing_request_id=vote["signing_request_id"],
+        signing_requested_at=vote["signing_requested_at"],
+        authenticated_at=vote["authenticated_at"],
+        authentication_methods=vote["authentication_methods"],
+        authentication_context=vote["authentication_context"],
+    )
 
 
 async def resolve_run(pool, caller: Caller, run_id: UUID, body: RunResolveRequest, *,
@@ -1703,6 +2382,7 @@ async def resolve_run(pool, caller: Caller, run_id: UUID, body: RunResolveReques
         mapping = _opened(await store.pii_mapping(conn, run_id), run_id, keys) or {}
         nodes = [
             out.model_copy(update={"output": resolved(out.output, mapping),
+                                   "input": resolved(out.input, mapping),
                                    "error_message": resolved(out.error_message, mapping)})
             for out in map(_execution_out, await store.execution_history(conn, run_id))
             if body.nodes is None or out.node_ref in body.nodes
@@ -1733,10 +2413,12 @@ async def cancel_run(pool, caller: Caller, run_id: UUID, body: RunCancelRequest,
     nobody made would be worse than none. A node still working when the stop
     arrives finishes, and its result is dropped (`_record`).
 
-    **The reason is optional** and stored with the run's placeholders, like a
-    reason at the gate (E7); who stopped the run, and when, is audited either
-    way. The audit entry names the state and the stopped nodes, never the
-    reason: the log is kept for good, the run's content only for its period.
+    **The reason is optional — outside GxP mode** — and stored with the run's
+    placeholders, like a reason at the gate (E7); who stopped the run, and
+    when, is audited either way. The audit entry names the state and the
+    stopped nodes and says whether a reason was given, never the reason: the
+    log is kept for good, the run's content only for its period. In a scope in
+    GxP mode stopping a run without a reason is refused (CHY-283).
 
     A run that is already over is refused rather than stopped a second time —
     see RunAlreadyFinished.
@@ -1751,27 +2433,87 @@ async def cancel_run(pool, caller: Caller, run_id: UUID, body: RunCancelRequest,
             require(canceller, "reviewer")
         if run_row["status"] in _TERMINAL_RUN_STATES:
             raise RunAlreadyFinished(run_row["status"])
+        await _require_reason_in_gxp_mode(conn, run_row, body.reason, what="stopping a run")
         reason = await _reason_with_placeholders(conn, run_row, body.reason, engine.placeholders)
         stopped = await store.cancel_open_executions(conn, run_id, reason)
-        row = await store.set_run_status(conn, run_id, CANCELLED, error=reason)
+        row = await _end_run(conn, run_id, CANCELLED, error=reason)
         await write_audit(
             conn, action=ACTION_RUN_CANCELLED, actor_id=canceller.id,
             target=target_ref("workflow_run", run_id),
             payload={"from_status": run_row["status"], "nodes": stopped,
-                     "started_by_canceller": run_row["actor_id"] == canceller.id},
+                     "started_by_canceller": run_row["actor_id"] == canceller.id,
+                     # CHY-283: the reason itself is the run's error_message.
+                     "reason_given": gxp_mode.reason_given(body.reason)},
         )
     return _run_out(row)
 
 
-def _a_person(actor) -> None:
-    """Refuse a technical account where a person has to answer (CHY-275).
+@dataclass(frozen=True)
+class _Result:
+    """What is being decided on, as far as the rule of who may decide asks.
 
-    At a gate and for a sample's verdict. The mark comes from the identity
-    provider's group chy-service-accounts and is refreshed on every request
-    (CHY-163), so an account moved into the group is refused from its next call.
+    One value, because the three travel together from the gate and from both
+    kinds of sample to `_self_approval` and nowhere else.
     """
-    if actor.is_service_account:
-        raise ServiceAccountMayNotDecide
+
+    #: Whose GxP mode applies: the workflow's scope, or the direct call's.
+    scope_id: UUID
+    starters: decider.Starters
+    #: What the warning names it by — the run, the sample. Ids, never content
+    #: (CONVENTIONS §5).
+    ids: Mapping[str, str]
+
+
+async def _self_approval(conn, actor, result: _Result, *, approves: bool,
+                         gxp_mode: bool | None = None) -> bool | None:
+    """Apply the rule of who may decide (decider.py), with the mode as it is now.
+
+    Refuses in GxP mode — an admin, the starter, anyone while the starters
+    cannot be established (CHY-284, CHY-275) — and otherwise answers whether
+    this is the starter approving their own result. The mode is read on the
+    decision's connection, inside its transaction: a scope switched on while
+    the run waited decides under GxP rules (E5).
+
+    A self-approval is allowed outside GxP mode so that a one-person
+    installation can work at all, and it is not left quiet: the caller writes
+    the answer into the audit entry and the transport into the response; the
+    warning here is for whoever reads the application log.
+
+    `gxp_mode` is passed by a caller that reads the mode for something else as
+    well — the gate, for the signature (CHY-281) — so that both rules apply
+    one reading, not two that a switch in between could tell apart.
+    """
+    if gxp_mode is None:
+        gxp_mode = await store.gxp_mode(conn, result.scope_id)
+    self_approved = decider.judge_decision(
+        actor, starters=result.starters, gxp_mode=gxp_mode, approves=approves)
+    if self_approved:
+        logger.warning(
+            "A result was approved by the person who started it: nobody second "
+            "reviewed it (CHY-275). Allowed outside GxP mode and marked self_approved "
+            "in the audit log; in GxP mode it is refused.",
+            extra={**result.ids, "actor_id": str(actor.id),
+                   "scope_id": str(result.scope_id)},
+        )
+    return self_approved
+
+
+async def _starters_of_run(conn, run_row) -> decider.Starters:
+    """Who started the run, and the runs above it (E4).
+
+    A run nothing called is its own line, known from the row already held.
+    Only a run a sub_workflow node started is read upwards — in the context of
+    the person deciding, so what they may not see is missing and reported as
+    not established rather than read around row security.
+    """
+    if run_row["parent_run_id"] is None:
+        return decider.starters_of([run_row])
+    return decider.starters_of(await store.run_line(conn, run_row["id"]))
+
+
+def _marked(advance: Advance, self_approved: bool | None) -> Advance:
+    """The advance, saying that the starter approved it — for the response's notice."""
+    return replace(advance, self_approved=self_approved is True)
 
 
 async def record_oversight(
@@ -1786,7 +2528,8 @@ async def record_oversight(
     a person looked and said no. Conflating the two would make a governance
     decision show up as an incident in every report that counts failures — the
     same distinction the pilots draw, and the reason `rejected` is a status of
-    its own (CHY-83).
+    its own (CHY-83). The gate's execution says the same: it completes with
+    the decision and the reason as its output, it does not fail (CHY-328).
 
     Approval completes the gate's execution and hands the run back to
     `advance_run`. Not a second path through the state machine: continuing
@@ -1806,7 +2549,12 @@ async def record_oversight(
     the system context.
 
     **The reason is stored with placeholders** (CHY-234, E7), like everything
-    else the run keeps.
+    else the run keeps. **In GxP mode there is no decision without one
+    (CHY-283)** — approval and rejection alike; the mode is read here, so it
+    holds for a run that was waiting when the scope was switched on (E5). The
+    reason is the vote's (`review_votes.reason`), not the log's: the audit
+    entry says `reason_given` and carries the `execution_id` that, with the
+    actor, is that vote's key.
 
     **At a gate with areas, each area casts one vote (CHY-180, ADR-050).** The
     reviewer votes for their area — or names it, if they belong to several of
@@ -1819,15 +2567,40 @@ async def record_oversight(
     **A technical account never decides (CHY-275).** Its role may suffice, but
     it is not a person; refused before the run is looked up, so the refusal
     says nothing about whether the run exists.
+
+    **Whoever started the run is too close to it (CHY-275, E4).** In GxP mode
+    the starter — of this run or of a run above it — is refused, whatever the
+    decision; outside it an approval by the starter is accepted, audited as
+    `self_approved`, logged as a warning and reported in `Advance.self_approved`.
+    **And in GxP mode an admin does not decide (CHY-284).** Both are asked once
+    the run is found and before anything else about it, with the scope's mode
+    as it is at that moment: a run already waiting when the mode was switched
+    on is decided under it (E5). See decider.py for the rule.
+
+    **In GxP mode every signature has a sign-in of its own (CHY-280,
+    REQ-GATE-006).** The decision names a signing request the person made for
+    it (`request_signature`), and the token is from a sign-in at the identity
+    provider after that request. Without both, `FreshSignInRequired`; the vote
+    keeps the sign-in and the request. A signing request outside GxP mode is
+    refused rather than ignored.
     """
     reviewer = await resolve_actor(pool, caller)
     require(reviewer, "reviewer")
-    _a_person(reviewer)
+    decider.require_person(reviewer)
 
     async with acting.acting_as(pool, reviewer.id) as conn, conn.transaction():
         run_row = await store.lock_run(conn, run_id)
         if run_row is None:
             raise RunNotFound
+        definition_row = await store.workflow(conn, run_row["workflow_id"])
+        # Not `gxp_mode`: that is the kernel module, used below for the reason.
+        in_gxp_mode = await store.gxp_mode(conn, definition_row["scope_id"])
+        self_approved = await _self_approval(
+            conn, reviewer,
+            _Result(definition_row["scope_id"], await _starters_of_run(conn, run_row),
+                    ids={"run_id": str(run_id)}),
+            approves=body.decision == votes.APPROVED, gxp_mode=in_gxp_mode,
+        )
         if run_row["status"] != AWAITING:
             raise RunNotAwaitingOversight(run_row["status"])
 
@@ -1838,26 +2611,66 @@ async def record_oversight(
             # run continue from a position nobody recorded.
             raise OversightGateMissing(run_id)
 
+        await _require_reason_in_gxp_mode(conn, run_row, body.reason,
+                                          what="a decision at a gate")
+
+        # What the decision is cast on, and in GxP mode the signature it is
+        # (CHY-281, CHY-282) and the sign-in made for it (CHY-280). Before
+        # anything is written: a refusal leaves the gate as it was.
+        signer = _signer(caller, reviewer) if in_gxp_mode else None
+        if signer is None and body.signing_request is not None:
+            raise SigningRequestOutsideGxpMode
+        signing = await _signing(conn, gate, body, reviewer.id, signer=signer)
+        if signer is not None:
+            signing = replace(signing, reauthentication=await _reauthenticated(
+                conn, gate, body, signing, caller))
+
         # Before it is written anywhere: the vote, the gate and the run each
         # keep it (CHY-234, E7).
         reason = await _reason_with_placeholders(conn, run_row, body.reason, engine.placeholders)
         tally = await _tally(conn, run_row, gate,
-                             store.Vote(reviewer.id, body.decision, reason), body.area)
+                             replace(signing, reason=reason), body.area)
         await write_audit(
             conn, action=ACTION_RUN_OVERSIGHT, actor_id=reviewer.id,
             target=target_ref("workflow_run", run_id),
+            # self_approved (CHY-275): true where the starter approved their
+            # own run, null where that could not be established. Always
+            # written, so an entry without the key is one from before the rule.
+            # The signature without its name (CHY-281): meaning, checksum and
+            # whether it is one. The log is kept for good and stays
+            # pseudonymous (ADR-016); the plain name is in the vote, which
+            # goes with the run's trace. The role is the entry's actor_role.
+            # The request and the sign-in time (CHY-280): with the request's
+            # own entry they show, for good, that the sign-in came between the
+            # two. Null outside GxP mode, and always written, as self_approved.
             payload={"decision": body.decision, "node_id": str(gate["node_id"]),
+                     # CHY-283: where the reason is — the vote of this actor
+                     # on this execution — and whether there is one.
+                     "execution_id": str(gate["id"]),
+                     "reason_given": gxp_mode.reason_given(body.reason),
+                     "self_approved": self_approved,
+                     "meaning": signing.meaning, "content_sha256": signing.content_sha256,
+                     "electronic_signature": signing.signer is not None,
+                     **_sign_in_payload(signing.reauthentication),
                      **tally.payload},
         )
 
         if tally.outcome == votes.PENDING:
             # Four eyes, first pair, or an area still to vote: recorded,
             # audited, and the run waits. Nothing is completed or fired.
-            return Advance(_run_out(run_row), 0)
+            return _marked(Advance(_run_out(run_row), 0), self_approved)
 
         if tally.outcome == votes.REJECTED:
-            await store.fail_execution(conn, gate["id"], reason or "rejected")
-            row = await store.set_run_status(conn, run_id, "rejected", error=reason)
+            # The gate completes with the decision, as an escalation does — it
+            # does not fail (CHY-328). A failed gate showed in `GET …/nodes` as
+            # broken, and a count of failed steps (ADR-044, way 3) would count
+            # a person's no as an incident. The reason stays with the gate, in
+            # its output: a content column like `error_message`, purged and
+            # resolved alike (E7). The run ends through _end_run, sealed (CHY-290).
+            await store.complete_execution(
+                conn, gate["id"],
+                output={"decision": votes.REJECTED, "reason": reason}, model_used=None)
+            row = await _end_run(conn, run_id, "rejected", error=reason)
             return Advance(_run_out(row), 0)
 
         if tally.outcome == votes.ESCALATED:
@@ -1870,8 +2683,166 @@ async def record_oversight(
         else:
             await _release(conn, run_row, gate)
 
-    return await advance_run(engine.pool, run_id, registry=engine.registry,
-                             keys=engine.placeholders.keys)
+    return _marked(await advance_run(engine.pool, run_id, registry=engine.registry,
+                                     keys=engine.placeholders.keys), self_approved)
+
+
+def _signer(caller: Caller, reviewer) -> store.Signer:
+    """Who signs, as they are now — in GxP mode, where a decision is a signature.
+
+    The name, the username and the role are copied into the vote (CHY-281,
+    E6): after an erasure (ADR-016) the actors row would hold none of them. No
+    full name in the token is refused, never filled in with the username: that
+    would be a manifestation that is no name (21 CFR 11.50(a)(1)).
+    """
+    name = full_name_of(caller)
+    if name is None:
+        raise SignerNameMissing
+    return store.Signer(name, caller.username, reviewer.role)
+
+
+async def _signing(conn, gate, body: OversightDecision | SigningRequestCreate,
+                   reviewer_id: UUID, *, signer: store.Signer | None) -> store.Vote:
+    """The vote as cast on this gate's input — and with a `signer`, as a signature.
+
+    Every vote carries the checksum of the gate's input as the run stored it
+    (CHY-282, E7) and the meaning the gate fixes, if any (CHY-281, E6). A
+    checksum the person sends is compared first: if it is not the gate's, the
+    input they read is not the input at the gate, and the decision would land
+    on content nobody saw.
+
+    A `signer` is given in GxP mode, where the decision is an electronic
+    signature (21 CFR Part 11), and two more things are refused rather than
+    made up: a decision that does not name the input it signs, and a gate
+    that fixes no meaning. Outside GxP mode nothing personal is copied: a
+    plain name in a run's trace leaves the pseudonymous design for nothing.
+
+    The reason is filled in by the caller, with the run's placeholders.
+    """
+    row = await store.gate_to_sign(conn, gate["id"])
+    if row["input_data"] is None:
+        # The content period ran out while the run waited; the expiry of
+        # gates ends such a run (ADR-050). There is nothing to bind a vote to.
+        raise RunContentPurged
+    checksum = signatures.content_checksum(_as_mapping(row["input_data"]))
+    if body.content_sha256 is not None and body.content_sha256 != checksum:
+        raise GateContentDiffers
+    vote = store.Vote(reviewer_id, body.decision, None, meaning=row["signature_meaning"],
+                      content_sha256=checksum)
+    if signer is None:
+        return vote
+    if body.content_sha256 is None:
+        raise SignedContentNotNamed
+    if row["signature_meaning"] is None:
+        raise GateMeaningMissing(row["node_ref"])
+    return replace(vote, signer=signer)
+
+
+async def _reauthenticated(conn, gate, body: OversightDecision, signing: store.Vote,
+                           caller: Caller) -> store.Reauthentication:
+    """The sign-in this signature is given with, if it was made for it (CHY-280).
+
+    The decision names a signing request; it has to be this person's, for
+    this gate pass, this decision and the checksum just computed — a request
+    for anything else is no statement about this decision. The token's
+    auth_time has to be at or after the request, and the request not expired
+    (kernel/signatures.py). A request signs once without a check here: it is
+    bound to one person and one gate pass, where that person votes once (the
+    primary key of 027, ReviewerAlreadyDecided). That the sign-in signed
+    nothing before, the database refuses at the insert (migration 054) — a
+    check here would be a second round trip and a race.
+    """
+    if body.signing_request is None:
+        raise FreshSignInRequired(signatures.NO_SIGNING_REQUEST)
+    request = await store.signing_request(conn, body.signing_request)
+    if (request is None or request["execution_id"] != gate["id"]
+            or request["actor_id"] != signing.actor_id
+            or request["decision"] != body.decision
+            or request["content_sha256"] != signing.content_sha256):
+        raise FreshSignInRequired(signatures.SIGNING_REQUEST_UNKNOWN)
+    sign_in = sign_in_of(caller)
+    shortfall = signatures.sign_in_shortfall(
+        sign_in.at if sign_in is not None else None,
+        requested_at=request["requested_at"], expires_at=request["expires_at"],
+        now=request["now"])
+    if shortfall is not None:
+        raise FreshSignInRequired(shortfall)
+    return store.Reauthentication(request["id"], sign_in.at, sign_in.methods, sign_in.context)
+
+
+def _sign_in_payload(reauthentication: store.Reauthentication | None) -> dict:
+    """The sign-in as the audit entry of a decision names it (CHY-280).
+
+    The request's id and the sign-in's time, nothing about how: amr and acr
+    are the identity provider's words, kept with the vote, not judged here,
+    and an entry kept for good holds only what took effect (ADR-032).
+    """
+    if reauthentication is None:
+        return {"signing_request": None, "authenticated_at": None}
+    return {"signing_request": str(reauthentication.signing_request_id),
+            "authenticated_at": reauthentication.at.isoformat()}
+
+
+async def request_signature(pool, caller: Caller, run_id: UUID,
+                            body: SigningRequestCreate) -> SigningRequestOut:
+    """A person asks to sign one decision at the gate a run waits at (CHY-280).
+
+    In GxP mode every signature needs a sign-in of its own (REQ-GATE-006): an
+    authentication at the identity provider made for that decision, not the
+    one the session began with. The request is how the API knows the order —
+    it is kept with the database's time, and the decision counts only with a
+    sign-in after it (`record_oversight`). Valid for
+    `signatures.SIGNING_REQUEST_LIFETIME`, and for one decision.
+
+    Everything the decision itself would refuse before the sign-in is refused
+    here already, so nobody signs in again to be turned away: role, technical
+    account, the starter and admin rule with the mode as it is now (E5), the
+    run waiting at a gate, the checksum of its input, the gate's meaning and
+    the full name in the token. Outside GxP mode there is nothing to sign, and
+    a request is refused rather than kept for nothing.
+
+    Audited in the same transaction: who asked to sign which decision on which
+    input, and until when — the decision's entry names the same request.
+    """
+    reviewer = await resolve_actor(pool, caller)
+    require(reviewer, "reviewer")
+    decider.require_person(reviewer)
+
+    async with acting.acting_as(pool, reviewer.id) as conn, conn.transaction():
+        run_row = await store.lock_run(conn, run_id)
+        if run_row is None:
+            raise RunNotFound
+        definition_row = await store.workflow(conn, run_row["workflow_id"])
+        if not await store.gxp_mode(conn, definition_row["scope_id"]):
+            raise SigningRequestOutsideGxpMode
+        await _self_approval(
+            conn, reviewer,
+            _Result(definition_row["scope_id"], await _starters_of_run(conn, run_row),
+                    ids={"run_id": str(run_id)}),
+            approves=body.decision == votes.APPROVED, gxp_mode=True,
+        )
+        if run_row["status"] != AWAITING:
+            raise RunNotAwaitingOversight(run_row["status"])
+        gate = await store.running_execution(conn, run_id)
+        if gate is None:
+            raise OversightGateMissing(run_id)
+        signing = await _signing(conn, gate, body, reviewer.id,
+                                 signer=_signer(caller, reviewer))
+        row = await store.open_signing_request(conn, gate["id"], signing,
+                                               signatures.SIGNING_REQUEST_LIFETIME)
+        await write_audit(
+            conn, action=ACTION_RUN_SIGNING_REQUESTED, actor_id=reviewer.id,
+            target=target_ref("workflow_run", run_id),
+            payload={"signing_request": str(row["id"]), "node_id": str(gate["node_id"]),
+                     "decision": body.decision, "content_sha256": signing.content_sha256,
+                     "meaning": signing.meaning,
+                     "requested_at": row["requested_at"].isoformat(),
+                     "expires_at": row["expires_at"].isoformat()},
+        )
+    return SigningRequestOut(
+        id=row["id"], run_id=run_id, node_ref=row["node_ref"], decision=body.decision,
+        content_sha256=signing.content_sha256, meaning=signing.meaning,
+        requested_at=row["requested_at"], expires_at=row["expires_at"])
 
 
 @dataclass(frozen=True)
@@ -1895,6 +2866,11 @@ async def _tally(conn, run_row, gate, vote: store.Vote, area: str | None) -> _Ta
     # for a gate reached before migration 044.
     level = await store.review_level(conn, gate["id"]) or role
     if not names:
+        # An area named here would be accepted and take no effect, and the
+        # reviewer could believe they voted for it (CHY-328, ADR-032). Refused
+        # before the vote is written, as at a gate that asks for other areas.
+        if area is not None:
+            raise ReviewAreaNotAtGate(area, [])
         await store.record_vote(conn, gate["id"], vote)
         approved = (await store.approvals(conn, gate["id"])
                     if vote.decision == votes.APPROVED else 0)
@@ -1966,7 +2942,8 @@ async def _release(conn, run_row, gate, output: Mapping | None = None) -> None:
                          excluding=_escalation_edges(graph, gate["node_id"]))
     await _record_exhausted(conn, graph, run_id, gate["node_id"], firing)
     if firing.failure:
-        await store.set_run_status(conn, run_id, "failed", error=firing.failure)
+        await _fail_run(conn, run_row, firing.failure,
+                        node_ref=graph.ref(gate["node_id"]), cause="no_way_on")
         return
     await store.record_traversals(conn, run_id, list(firing.taken))
     await store.set_run_status(conn, run_id, "running")
@@ -2005,8 +2982,24 @@ async def sample_detail(pool, caller: Caller, sample_id: UUID) -> ReviewSampleDe
     return ReviewSampleDetail(**dict(row))
 
 
+@dataclass(frozen=True)
+class SampleJudged:
+    """A sample with its verdict, and whether its originator gave it (CHY-275)."""
+
+    sample: ReviewSampleOut
+    #: Whoever started the run — or made the direct call — confirmed their own
+    #: result, outside GxP mode (E4). The transport answers it with the
+    #: `Cohereny-Notice` header; it is not a field of the sample, because no
+    #: later read of the sample could fill it — the mark is in the audit entry.
+    self_approved: bool = False
+
+
+#: The verdict that lets a sampled result stand — what `approved` is at a gate.
+_CONFIRMED = "confirmed"
+
+
 async def judge_sample(pool, caller: Caller, sample_id: UUID, body: ReviewSampleVerdict,
-                       *, placeholders: Placeholders) -> ReviewSampleOut:
+                       *, placeholders: Placeholders) -> SampleJudged:
     """A person judges a drawn sample afterwards: confirmed or objected (ADR-050 point 6).
 
     From `reviewer` up, and only who may see it. Once per sample. The reason is
@@ -2014,67 +3007,101 @@ async def judge_sample(pool, caller: Caller, sample_id: UUID, body: ReviewSample
     content is cleared has nothing left to judge. An objection recalls nothing —
     the output went on — it is counted, a signal from operation (ADR-044, way 3).
     A technical account never judges (CHY-275).
+
+    Nor, in GxP mode, does an admin (CHY-284) or whoever started the run or
+    made the call (CHY-275, E4) — the rule of the gate, decider.py. Outside
+    GxP mode a confirmation by the originator is accepted and marked
+    `self_approved`: in the audit entry, as a warning in the log, and in the
+    answer. It counts into the signals from operation like any other verdict,
+    which is why it has to be tellable from one. In GxP mode a verdict without
+    a reason is refused, confirmed or objected (CHY-283).
     """
     reviewer = await resolve_actor(pool, caller)
     require(reviewer, "reviewer")
-    _a_person(reviewer)
+    decider.require_person(reviewer)
     async with acting.acting_as(pool, reviewer.id) as conn, conn.transaction():
         sample = await store.lock_workflow_sample(conn, sample_id)
         if sample is not None:
-            return await _judge_workflow_pass(conn, reviewer.id, sample, body, placeholders)
+            return await _judge_workflow_pass(conn, reviewer, sample, body, placeholders)
         sample = await store.lock_direct_sample(conn, sample_id)
         if sample is not None:
-            return await _judge_direct_call(conn, reviewer.id, sample, body, placeholders)
+            return await _judge_direct_call(conn, reviewer, sample, body, placeholders)
     raise SampleNotFound(sample_id)
 
 
-async def _judge_workflow_pass(conn, reviewer_id: UUID, sample, body: ReviewSampleVerdict,
-                               placeholders: Placeholders) -> ReviewSampleOut:
+async def _judge_workflow_pass(conn, reviewer, sample, body: ReviewSampleVerdict,
+                               placeholders: Placeholders) -> SampleJudged:
     """The verdict on a pass of a sample gate. The reason takes the run's
-    placeholders (CHY-234, E7)."""
+    placeholders (CHY-234, E7). Whoever started the run — or a run above it —
+    is its originator (E4)."""
+    run_row = await store.lock_run(conn, sample["run_id"])
+    self_approved = await _self_approval(
+        conn, reviewer,
+        _Result(sample["scope_id"], await _starters_of_run(conn, run_row),
+                ids={"run_id": str(sample["run_id"]), "sample_id": str(sample["sample_id"])}),
+        approves=body.verdict == _CONFIRMED,
+    )
     if sample["verdict"] is not None:
         raise SampleAlreadyJudged(sample["sample_id"])
-    run_row = await store.lock_run(conn, sample["run_id"])
     if run_row["content_purged_at"] is not None:
         raise RunContentPurged
+    await _require_reason_in_gxp_mode(conn, run_row, body.reason,
+                                      what="a verdict on a sample")
     reason = await _reason_with_placeholders(conn, run_row, body.reason, placeholders)
     row = await store.record_verdict(conn, sample["sample_id"], body.verdict, reason,
-                                     reviewer_id)
+                                     reviewer.id)
     await write_audit(
-        conn, action=ACTION_SAMPLE_REVIEWED, actor_id=reviewer_id,
+        conn, action=ACTION_SAMPLE_REVIEWED, actor_id=reviewer.id,
         target=target_ref("workflow_run", sample["run_id"]),
-        payload={"node_ref": sample["node_ref"], "verdict": body.verdict},
+        payload={"node_ref": sample["node_ref"], "verdict": body.verdict,
+                 # CHY-283: the reason itself is review_samples.reason.
+                 "sample_id": str(sample["sample_id"]),
+                 "reason_given": gxp_mode.reason_given(body.reason),
+                 "self_approved": self_approved},
     )
-    return ReviewSampleOut(**{**dict(sample), **dict(row)})
+    return SampleJudged(ReviewSampleOut(**{**dict(sample), **dict(row)}),
+                        self_approved=self_approved is True)
 
 
-async def _judge_direct_call(conn, reviewer_id: UUID, sample, body: ReviewSampleVerdict,
-                             placeholders: Placeholders) -> ReviewSampleOut:
+async def _judge_direct_call(conn, reviewer, sample, body: ReviewSampleVerdict,
+                             placeholders: Placeholders) -> SampleJudged:
     """The verdict on a drawn direct call (CHY-269).
 
     The reason is replaced by the scope's rules and the shipped patterns before
     it is kept. There is no mapping to number on from — the call kept none — so
     a value the rules catch becomes a placeholder that resolves to nothing,
     which is the point: nothing here may turn back into a name.
+
+    Whoever made the call is its originator (CHY-275, E4).
     """
+    self_approved = await _self_approval(
+        conn, reviewer,
+        _Result(sample["scope_id"], decider.caller_of_direct_call(sample["called_by"]),
+                ids={"sample_id": str(sample["sample_id"])}),
+        approves=body.verdict == _CONFIRMED,
+    )
     if sample["verdict"] is not None:
         raise SampleAlreadyJudged(sample["sample_id"])
     if sample["content_purged_at"] is not None:
         raise SampleContentPurged(sample["sample_id"])
+    await gxp_mode.require_reason(conn, sample["scope_id"], body.reason,
+                                  what="a verdict on a sample")
     reason = body.reason
     if reason:
         policy = await placeholders.policy_for(sample["scope_id"])
         reason = redact({"text": reason}, rules=policy.rules,
                         identifiers=policy.identifiers).texts["text"]
     row = await store.record_direct_verdict(conn, sample["sample_id"], body.verdict, reason,
-                                            reviewer_id)
+                                            reviewer.id)
     await write_audit(
-        conn, action=ACTION_DIRECT_CALL_SAMPLE_REVIEWED, actor_id=reviewer_id,
+        conn, action=ACTION_DIRECT_CALL_SAMPLE_REVIEWED, actor_id=reviewer.id,
         target=target_ref("direct_call_sample", sample["sample_id"]),
         payload={"scope_id": str(sample["scope_id"]), "task_type": sample["task_type"],
-                 "verdict": body.verdict},
+                 "verdict": body.verdict, "self_approved": self_approved,
+                 "reason_given": gxp_mode.reason_given(body.reason)},
     )
-    return ReviewSampleOut(**{**dict(sample), **dict(row)})
+    return SampleJudged(ReviewSampleOut(**{**dict(sample), **dict(row)}),
+                        self_approved=self_approved is True)
 
 
 @dataclass(frozen=True)
@@ -2183,7 +3210,7 @@ async def _expire_gate(conn, gate) -> None:
         f"({gate['review_timeout']}); on_timeout is reject (ADR-050)."
     )
     await store.expire_execution(conn, gate["execution_id"], message)
-    await store.set_run_status(conn, gate["run_id"], EXPIRED, error=message)
+    await _end_run(conn, gate["run_id"], EXPIRED, error=message)
     if reason == "content_period":
         await store.clear_run_content(conn, [gate["run_id"]])
     await write_audit(
@@ -2223,7 +3250,8 @@ async def _escalate(conn, run_row, gate: _Gate, *, reason: str,
                              escalation_edges=_escalation_edges(graph, gate.node_id))
     await _record_exhausted(conn, graph, run_row["id"], gate.node_id, firing)
     if firing.failure:
-        await store.set_run_status(conn, run_row["id"], "failed", error=firing.failure)
+        await _fail_run(conn, run_row, firing.failure,
+                        node_ref=graph.ref(gate.node_id), cause="no_way_on")
         return False
     await store.record_traversals(conn, run_row["id"], list(firing.taken))
     await store.set_run_status(conn, run_row["id"], "running")
@@ -2238,9 +3266,78 @@ async def _escalate(conn, run_row, gate: _Gate, *, reason: str,
     return True
 
 
+# ── runs whose process died (CHY-326) ─────────────────────────────────────────
+
+#: How long a run may go without a sign of life before `cc runs reap` gives it
+#: up for dead. A sign of life is a node starting or ending (store.stale_runs).
+#: The longest a live process goes without one is a round's claimed nodes run
+#: one after another: each model call may try every model of its fallback
+#: chain, each for up to five minutes (core/completion.py), and a fork claims
+#: several nodes in one round. An hour covers a chain of four models at a fork
+#: of three; six leave room for slower hosts — and are still short against a
+#: content period, which is counted in days. A run reaped while alive after all
+#: loses only its late answer (`_locked_unless_stopped`).
+IN_FLIGHT_LIMIT = timedelta(hours=6)
+
+
+async def reap_runs(pool, periods: Periods, *, older_than: timedelta = IN_FLIGHT_LIMIT,
+                    dry_run: bool = False) -> dict[str, int]:
+    """End the runs whose process died. Returns the counts.
+
+    A node's claim is committed before it runs; if the process ends before the
+    result is recorded — a deploy during a model call — the run stays
+    `running`, and nothing would ever continue it: `advance_run` is called
+    only where a run changes state, and the run changes none. The purge leaves
+    a running run alone, so its content outlived every period (R3-01).
+
+    Started by the operator's timer (`cc runs reap`), with `cc oversight
+    expire` and `cc retention purge`; in the system context, like those. A run
+    `running` without a sign of life for longer than `older_than` ends as
+    `failed`, its executions in flight with it, saying the process did not
+    return. The audit entry (`workflow.run_failed`, cause `process_lost`)
+    names no person: none acted. Past the content period of its scope,
+    counted from the last sign of life, the content goes in the same step —
+    as for an expired gate, because the purge would count the run from its
+    new `completed_at` and keep it a whole period more.
+
+    Each run in its own transaction, under its lock, and checked again there:
+    a late process may have recorded since it was found. `dry_run` counts
+    what would happen and changes nothing.
+    """
+    scope_ids, keep_days = periods.finite(RetentionClass.RUN_CONTENT)
+    async with pool.acquire() as conn:
+        found = await store.stale_runs(conn, older_than, scope_ids, keep_days)
+    counts = {"runs_reaped": 0, "runs_cleared": 0}
+    for candidate in found:
+        if not dry_run:
+            async with pool.acquire() as conn, conn.transaction():
+                run_row = await store.lock_run(conn, candidate["run_id"])
+                if run_row is None or not await store.still_stale(
+                        conn, candidate["run_id"], older_than):
+                    continue
+                await _reap(conn, run_row, candidate)
+        counts["runs_reaped"] += 1
+        counts["runs_cleared"] += bool(candidate["content_due"])
+    return counts
+
+
+async def _reap(conn, run_row, candidate) -> None:
+    """The run and its executions in flight end as `failed`; past the content
+    period the content goes too. In the caller's transaction, under the lock."""
+    last_seen = candidate["last_seen"].isoformat()
+    message = (f"The process running this run did not return: no sign of life since "
+               f"{last_seen} (CHY-326).")
+    in_flight = await store.fail_open_executions(conn, run_row["id"], message)
+    await _fail_run(conn, run_row, message,
+                    node_ref=in_flight[0] if len(in_flight) == 1 else None,
+                    cause="process_lost", in_flight=in_flight, last_seen=last_seen)
+    if candidate["content_due"]:
+        await store.clear_run_content(conn, [run_row["id"]])
+
+
 # ── retention (CHY-17, ADR-046) ───────────────────────────────────────────────
 
-async def purge_runs(conn, periods: Periods) -> dict[str, int]:
+async def purge_runs(conn, periods: Periods) -> PurgeResult:
     """Apply the retention periods to workflow runs, in the caller's transaction.
 
     Content first: clear what went in and came out of every run past its
@@ -2249,7 +3346,9 @@ async def purge_runs(conn, periods: Periods) -> dict[str, int]:
     The period of a run is the one that applies in its workflow's scope
     (kernel.retention). Finished runs count, and so do runs waiting for
     documents, which do no work (ADR-049); a running run, or one at a gate, is
-    never touched (CHY-254).
+    not touched here (CHY-254). Neither is left for good: `expire_gates` ends a
+    gate nobody decides, `reap_runs` a run whose process died (CHY-326), and
+    from then on the run is an ended one like every other.
     """
     scope_ids, keep_days = periods.finite(RetentionClass.RUN_CONTENT)
     cleared = await store.runs_past_period(conn, scope_ids, keep_days, only_uncleared=True)
@@ -2258,12 +3357,18 @@ async def purge_runs(conn, periods: Periods) -> dict[str, int]:
 
     scope_ids, keep_days = periods.finite(RetentionClass.RUN_TRACE)
     expired = await store.runs_past_period(conn, scope_ids, keep_days, only_uncleared=False)
-    deleted, held = await store.delete_runs(conn, expired) if expired else (0, 0)
-    return {"workflow_runs_cleared": len(cleared), "workflow_runs_deleted": deleted,
-            "workflow_runs_held": held}
+    deleted, held = await store.delete_runs(conn, expired) if expired else ([], 0)
+    # The ids go into the purge's audit entry (CHY-285): a run that is missing
+    # from an export can then be found in the log as purged. The held runs are
+    # not named — nothing happened to them yet.
+    return PurgeResult(
+        counts={"workflow_runs_cleared": len(cleared), "workflow_runs_deleted": len(deleted),
+                "workflow_runs_held": held},
+        affected={"workflow_runs_cleared": cleared, "workflow_runs_deleted": deleted},
+    )
 
 
-async def purge_direct_samples(conn, periods: Periods) -> dict[str, int]:
+async def purge_direct_samples(conn, periods: Periods) -> PurgeResult:
     """Apply the retention periods to drawn direct calls, in the caller's transaction.
 
     As for runs (CHY-269): content first — prompt, answer and reason cleared
@@ -2281,8 +3386,12 @@ async def purge_direct_samples(conn, periods: Periods) -> dict[str, int]:
                                                      only_uncleared=False)
     if expired:
         await store.delete_direct_samples(conn, expired)
-    return {"direct_call_samples_cleared": len(cleared),
-            "direct_call_samples_deleted": len(expired)}
+    return PurgeResult(
+        counts={"direct_call_samples_cleared": len(cleared),
+                "direct_call_samples_deleted": len(expired)},
+        affected={"direct_call_samples_cleared": cleared,
+                  "direct_call_samples_deleted": expired},
+    )
 
 
 async def high_risk_scopes(conn) -> set[UUID]:
@@ -2295,6 +3404,17 @@ async def high_risk_scopes(conn) -> set[UUID]:
     return await store.high_risk_scopes(conn)
 
 
+async def active_workflow_scopes(conn) -> set[UUID]:
+    """Scopes holding an active workflow, whatever its risk class (CHY-302).
+
+    Handed to the kernel by the transport, as `high_risk_scopes` is: the
+    kernel decides what GxP mode asks of the periods in such a scope — when a
+    period changes and when a scope is switched on — and imports no context to
+    learn where workflows run.
+    """
+    return await store.active_workflow_scopes(conn)
+
+
 async def workflow_scopes(conn) -> dict[UUID, UUID]:
     """Each workflow's scope, for a context that keeps rows per workflow.
 
@@ -2302,3 +3422,149 @@ async def workflow_scopes(conn) -> dict[UUID, UUID]:
     table is this context's (CHY-231).
     """
     return await store.workflow_scopes(conn)
+
+
+# ── finding runs (CHY-286) ────────────────────────────────────────────────────
+
+async def workflow_names(pool, workflow_ids: list[UUID]) -> dict[UUID, str]:
+    """`name vN` per workflow id, for the audit search to name its targets.
+
+    Published so the audit log names a workflow without reading this context's
+    table (ADR-030): the transport hands this to kernel.audit_search, which
+    cannot import a context. Workflow definitions are readable by every
+    consumer (`get_workflow`), so their names are no secret from a reader.
+    """
+    return await store.workflow_labels(pool, list(workflow_ids))
+
+
+#: A page of the run list. Smaller than the audit log's bound: every row is a
+#: run, and a page is for looking through, not for copying.
+RUN_PAGE_MAX = 200
+
+
+async def list_runs(pool, caller: Caller, filters: RunFilter | None = None, *,
+                    after: UUID | None = None, limit: int = 50) -> RunListOut:
+    """Runs the caller sees, newest first, narrowed by status, workflow, starter and period.
+
+    Before CHY-286 a run could be found only by its id, which somebody had to
+    have kept: no list, so nothing showed which runs had failed, been rejected
+    or expired (US-054), and a run whose id was lost could not be found again
+    for as long as it was kept (21 CFR 11.10(c)).
+
+    Row security decides what is listed, as for one run (CHY-92): starter,
+    members of the workflow's scope chain, admin. The list shows nobody a run
+    they could not open by id.
+
+    Narrowing by starter to somebody else needs admin, as the audit log's
+    question "what did this person do" does (CHY-31): a list of one person's
+    runs is a record of that person, even when each run in it is visible. One's
+    own runs are always open.
+    """
+    filters = filters or RunFilter()
+    reader = await resolve_actor(pool, caller)
+    require(reader, "consumer")
+    started_by = filters.started_by
+    if started_by is not None and started_by != reader.id and not reader.has_at_least("admin"):
+        raise AccessDenied(required="admin", actual=reader.role)
+    async with acting.acting_as(pool, reader.id) as conn:
+        position = None
+        if after is not None:
+            position = await store.run_position(conn, after)
+            if position is None:
+                raise CursorUnknown.run()
+        rows = await store.runs(conn, filters, position=position,
+                                limit=min(limit, RUN_PAGE_MAX))
+    names = await display_names(pool, [row["actor_id"] for row in rows])
+    return RunListOut(items=[
+        RunSummaryOut(**dict(row), actor_name=names.get(row["actor_id"])) for row in rows])
+
+
+# ── checking the seals (CHY-290) ──────────────────────────────────────────────
+
+async def check_run_seals(conn) -> seal.RunsReport:
+    """Every seal against its run as it is now, for `cc verify`.
+
+    On the caller's connection, in its transaction and in the system context:
+    the check works for the installation and has to see every run, whoever
+    started it. The seals and the purges are read from the audit log, whose
+    chain `cc verify` checks beside this — a seal is worth what the chain says
+    about the entry that holds it.
+
+    A run's rows may change after its end in two ways the log accounts for:
+    the purge clears its content (named in `retention.purged`, or by an expiry
+    past the content period) and later deletes it (named in `retention.purged`).
+    Anything else is a problem — contexts/orchestration/seal.py says which.
+    A finished run without a seal ended before migration 055; it is counted,
+    not judged.
+    """
+    accounted = await _accounted(conn)
+    report = seal.RunsReport()
+    sealed_runs: set[UUID] = set()
+    async for entry in audit_chain.entries_with_action(conn, ACTION_RUN_SEALED):
+        run_id = _run_of(entry.target_ref)
+        if run_id is None:
+            report.add(seal.RunProblem(seal.SEAL_UNREADABLE, None,
+                                       f"seal entry {entry.id} names {entry.target_ref!r}"))
+            continue
+        sealed_runs.add(run_id)
+        seal.judge(report, seal.SealEntry(run_id, entry.payload, entry.created_at),
+                   await store.run_record(conn, run_id), accounted)
+    async for run_id in store.finished_run_ids(conn):
+        if run_id not in sealed_runs:
+            report.counts["finished_unsealed"] += 1
+    return report
+
+
+def _run_of(target: str | None) -> UUID | None:
+    """The run a `workflow_run:<id>` target names; None for anything else.
+
+    A seal and an expiry are written only with this target. Another one means
+    the entry was changed — the chain reports that as well —, and the check
+    reports it rather than guess which run was meant, or stop.
+    """
+    kind, _, raw = (target or "").partition(":")
+    if kind != "workflow_run":
+        return None
+    try:
+        return UUID(raw)
+    except ValueError:
+        return None
+
+
+def _ids(raw_ids) -> set[UUID]:
+    """The run ids a purge entry lists; one that is not an id is left out, and
+    its run then counts as unaccounted — reported, not hidden."""
+    found = set()
+    for raw in raw_ids:
+        run_id = _run_of(f"workflow_run:{raw}")
+        if run_id is not None:
+            found.add(run_id)
+    return found
+
+
+async def _accounted(conn) -> seal.Accounted:
+    """What the log says the purge and the expiry did to runs.
+
+    The purge names the runs it cleared and deleted (CHY-285, kernel/retention.py
+    affected_summary) — up to a bound by id, above it by a hash only. An expiry
+    past the content period clears the run in the same step and names it as
+    its target (`_expire_gate`).
+    """
+    cleared: set[UUID] = set()
+    deleted: set[UUID] = set()
+    hashed_until = None
+    async for entry in audit_chain.entries_with_action(conn, ACTION_RETENTION_PURGED):
+        affected = entry.payload.get("affected", {})
+        for key, into in (("workflow_runs_cleared", cleared), ("workflow_runs_deleted", deleted)):
+            summary = affected.get(key)
+            if summary is None:
+                continue
+            if "ids" in summary:
+                into.update(_ids(summary["ids"]))
+            else:
+                hashed_until = entry.created_at
+    async for entry in audit_chain.entries_with_action(conn, ACTION_RUN_EXPIRED):
+        run_id = _run_of(entry.target_ref)
+        if entry.payload.get("reason") == "content_period" and run_id is not None:
+            cleared.add(run_id)
+    return seal.Accounted(frozenset(cleared), frozenset(deleted), hashed_until)

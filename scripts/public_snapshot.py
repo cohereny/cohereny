@@ -26,7 +26,10 @@ brings the commit to main, and the hold ends by itself.
 A release, in order (CHY-271, Semantic Versioning since 0.2.0):
 
   1. On dev: raise `version` in pyproject.toml — its one place (core/version.py). A new
-     minor version for new or changed behaviour, a patch version for corrections only
+     minor version for new or changed behaviour, a patch version for corrections only.
+     Then regenerate the two things that carry the version, or the test job fails until
+     they are committed: the contracts (`scripts/export_openapi.py`) and the requirements
+     matrix (`scripts/requirements.py --write`)
   2. On dev: the section `## X.Y.Z — YYYY-MM-DD` in CHANGELOG.md and CHANGELOG.de.md
   3. dev → test → main, each through a merge request
   4. Tag the merge commit on main `vX.Y.Z` in GitLab
@@ -88,6 +91,12 @@ PUBLIC: tuple[str, ...] = (
     "Dockerfile", "LICENSE.md",
     "MODEL-DRIFT.md",
     "README.md", "SECURITY.md", "openapi.yaml", "pyproject.toml", "quality-baseline.json",
+    # The requirements and the matrix generated from them (CHY-294): what a customer
+    # under GxP reviews and adopts, so they go with every snapshot.
+    "REQUIREMENTS.md", "REQUIREMENTS.de.md", "requirements/",
+    # The GxP supplier documents, English and German (CHY-298, E1): written for the
+    # customer, and tests/test_gxp_docs.py reads them, which ships too.
+    "gxp/",
     "api/", "assets/", "cli/", "contexts/", "contracts/", "core/", "deploy/", "docker/",
     "kernel/", "migrations/", "pilots/", "router/", "scripts/", "steps/", "tests/",
     # Not in this repository: --export --docs copies the whitepaper and arc42 there
@@ -98,6 +107,7 @@ PUBLIC: tuple[str, ...] = (
 #: Paths that stay in GitLab. Each for a reason worth one line.
 INTERNAL: tuple[str, ...] = (
     ".gitlab-ci.yml",        # deploys to the reference installation
+    ".gitlab/",              # merge request template of the self-hosted GitLab (CHY-294)
     ".sops.yaml",            # secret encryption setup of the reference installation
     ".env.dev.example",      # stage templates of the reference installation
     ".env.test.example",

@@ -60,7 +60,11 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from kernel.errors import InvalidIdentifiers, MalformedRedactionRule
+from kernel.errors import (
+    InvalidIdentifiers,
+    MalformedRedactionRule,
+    ReasonCarriesIdentifiers,
+)
 
 #: Category names become part of the placeholder and of the counts a trace
 #: records. Upper case so a placeholder cannot be mistaken for prose, bounded
@@ -106,6 +110,11 @@ def _digits(text: str) -> str:
 
 #: 15 characters (Norway) to 34. The IBAN pattern alone accepts twelve, which
 #: would catch article numbers that merely start like an IBAN.
+#:
+#: No check digit, unlike the tax id, and on purpose: an IBAN with a typo still
+#: names nearly the whole account and must be replaced all the same, and two
+#: letters, two digits and groups of four rarely match anything else. Eleven
+#: digits do, which is why TAX_ID needs its check digit (decided 11.11.2026).
 IBAN_LENGTHS = range(15, 35)
 
 #: E.164 allows at most 15 digits; fewer than 7 is an extension or a house
@@ -412,6 +421,71 @@ def _replace_rule(text: str, rule: Rule, numbering: _Numbering) -> str:
         return whole[: start - offset] + token + whole[end - offset:]
 
     return rule.pattern.sub(substitute, text)
+
+
+#: How a refusal names a category to the person who wrote the text: a reader
+#: of "what looks like an IBAN" knows what to remove, a reader of "IBAN" has
+#: to guess the convention. One label per shipped rule; a test holds the two
+#: lists together.
+CATEGORY_LABELS: dict[str, str] = {
+    "EMAIL": "an e-mail address",
+    "IBAN": "an IBAN",
+    "DATE_OF_BIRTH": "a date of birth",
+    "TAX_ID": "a tax id",
+    "PHONE": "a phone number",
+    "HEALTH_INSURANCE_NUMBER": "a health insurance number",
+}
+
+
+def identifier_categories_in(text: str, rules: Iterable[Rule] = SHIPPED_RULES) -> tuple[str, ...]:
+    """Which categories of identifier the rules find in `text` — never the values.
+
+    For free text that is kept for good: the reason of a withdrawn request for
+    GxP mode (CHY-279), the reason of a new workflow version (CHY-291), and
+    whatever else lands in the audit log as prose. Such a text cannot be
+    redacted later — the log is append-only — so it is read before it is
+    stored, and refused where this finds something. The answer is the list of
+    categories, sorted and without doubles, so that the refusal can say what
+    was found without repeating it.
+
+    The same reading as the redaction itself, by construction: this is
+    `redact`, and the categories are those that handed out a placeholder.
+    What would be replaced on the way to a model is what is found here, and
+    nothing else — an article number that fits the IBAN pattern and fails its
+    length passes both. The first draft read every rule against the original
+    text and found a phone number inside an IBAN the redaction had already
+    replaced; the order is part of the rules (see SHIPPED_RULES), not a detail
+    of them, and calling `redact` keeps it whatever `redact` comes to do.
+
+    The limit is the rules': a name nobody lists is not found (CHY-235), and
+    the default rules know German tax and insurance numbers. Found nothing is
+    "nothing of these kinds", not "no personal data".
+    """
+    return tuple(sorted(redact({"text": text}, rules=rules).counts))
+
+
+def describe_categories(categories: Iterable[str]) -> str:
+    """The categories as a refusal names them: "an e-mail address and an IBAN"."""
+    labels = [CATEGORY_LABELS.get(category, category.replace("_", " ").lower())
+              for category in categories]
+    if len(labels) <= 1:
+        return "".join(labels)
+    return ", ".join(labels[:-1]) + " and " + labels[-1]
+
+
+def refuse_identifiers_in(reason: str | None) -> None:
+    """Refuse a reason bound for the audit log where the shipped rules find an identifier.
+
+    One sentence for every place that writes prose into the log (CHY-283): the
+    reason of a period change, of a superseded or rejected block, of a new
+    workflow version. No reason, nothing to read. The limit is
+    `identifier_categories_in`'s: a name nobody lists passes.
+    """
+    if not reason:
+        return
+    categories = identifier_categories_in(reason)
+    if categories:
+        raise ReasonCarriesIdentifiers(categories, describe_categories(categories))
 
 
 def redact(

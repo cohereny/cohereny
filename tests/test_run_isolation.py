@@ -39,6 +39,8 @@ SYSTEM_CONTEXT_ALLOWED = {
     "contexts/pilots/store.py",   # the pilot thread's statements
     "cli/retention.py",           # the purge
     "cli/oversight.py",           # gates nobody decided, expired or escalated (ADR-050)
+    "cli/verify.py",              # `cc verify`: the seals of every run, read only (CHY-290)
+    "cli/runs.py",                # runs whose process died, ended as failed (CHY-326)
 }
 _SYSTEM_NAMES = {"get_system_pool", "as_system", "connect_as_system"}
 
@@ -50,12 +52,26 @@ def _sql() -> str:
                      for path in sorted(MIGRATIONS.glob("[0-9]*.sql")))
 
 
+#: Tables under row security that hold no content, and why. Equality with the
+#: content tables stays the rule below; an exception has to say what is
+#: worth hiding where there is no content.
+SECURED_WITHOUT_CONTENT: dict[str, str] = {
+    "signing_requests": (
+        "who asked to sign which decision at which gate pass (CHY-280, 054): seen by "
+        "whoever sees the gate pass, as the votes it turns into are"),
+}
+
+
 class TestTheMigrationsCoverTheContent:
     def test_every_content_table_gets_row_security(self):
         content = {t for t, e in INVENTORY.items() if e.content_columns}
         secured = set(re.findall(r"ALTER TABLE (\w+) ENABLE ROW LEVEL SECURITY", _sql()))
         assert content, "the inventory names no content tables"
-        assert secured == content
+        assert secured == content | set(SECURED_WITHOUT_CONTENT)
+
+    def test_an_exception_holds_no_content(self):
+        """An entry above that gained content columns belongs to the rule, not here."""
+        assert all(not INVENTORY[table].content_columns for table in SECURED_WITHOUT_CONTENT)
 
     def test_every_secured_table_has_a_policy_for_the_application(self):
         secured = set(re.findall(r"ALTER TABLE (\w+) ENABLE ROW LEVEL SECURITY", _sql()))
