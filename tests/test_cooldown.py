@@ -331,7 +331,9 @@ class TestTheCallers:
 
         assert resp.status_code == 200, resp.text
         assert [c.kwargs["json"]["model"] for c in http.post.call_args_list] == ["phi3-mini"]
-        payload = audit.await_args.kwargs["payload"]
+        # The fallback entry; the call itself writes a second one (CHY-285).
+        [payload] = [c.kwargs["payload"] for c in audit.await_args_list
+                     if c.kwargs["action"] == "routing.fell_back"]
         assert [(a["model"], a["outcome"]) for a in payload["attempts"]] == [
             ("gemma3-4b", "skipped"), ("phi3-mini", "answered")]
 

@@ -172,6 +172,7 @@ class TestWhoSeesAWorkflowRun:
 
 
 class TestDecidingNeedsToSeeTheRun:
+    @pytest.mark.req("REQ-GATE-003")
     async def test_a_reviewer_outside_the_scope_cannot_decide(self, pool, system_pool, world):
         """The role alone is not enough: the run is not found before anything is recorded."""
         with pytest.raises(RunNotFound):
@@ -189,6 +190,7 @@ class TestDecidingNeedsToSeeTheRun:
 
 
 class TestTechnicalAccountsDoNotDecide:
+    @pytest.mark.req("REQ-GATE-002")
     async def test_not_even_as_a_member_of_the_scope(self, pool, system_pool, world):
         """Member of the run's scope, role enough, and still refused (CHY-275).
 

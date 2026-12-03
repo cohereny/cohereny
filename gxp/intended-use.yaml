@@ -1,0 +1,29 @@
+# The words of the intended use (gxp/intended-use.md and .de.md, CHY-300).
+#
+# What each review level of a gate means, in English and German. The levels
+# themselves, and which data class and risk class ask for each at least, are
+# code (contexts/orchestration/votes.py); scripts/gxp_docs.py writes the table
+# from it and refuses a level here that the code does not have, and a level of
+# the code that has no text here. tests/test_gxp_intended_use.py holds both.
+levels:
+  sample:
+    en: >-
+      The run does not stop. The output leaves the workflow at once; a share of the
+      passes, set with the classification, is drawn into a review queue and judged
+      afterwards.
+    de: >-
+      Der Lauf hält nicht an. Die Ausgabe verlässt den Workflow sofort; ein Anteil der
+      Durchläufe, mit der Einstufung festgelegt, wird in eine Prüfwarteschlange gezogen
+      und danach beurteilt.
+  approver:
+    en: >-
+      The run waits until one person approves or rejects. A rejection ends the run.
+    de: >-
+      Der Lauf wartet, bis eine Person freigibt oder ablehnt. Eine Ablehnung beendet den
+      Lauf.
+  four_eyes:
+    en: >-
+      The run waits until two different people approve; one rejection ends the run.
+    de: >-
+      Der Lauf wartet, bis zwei verschiedene Personen freigeben; eine Ablehnung beendet
+      den Lauf.

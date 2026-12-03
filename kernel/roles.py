@@ -60,8 +60,33 @@ class Role(StrEnum):
 #: role name → rank. Derived from declaration order; ties are impossible.
 ROLE_ORDER: dict[str, int] = {role.value: rank for rank, role in enumerate(Role)}
 
-#: Every valid value of actors.role and scope_memberships.role.
+#: Every valid value of actors.role — the installation role.
 ROLE_NAMES: frozenset[str] = frozenset(role.value for role in Role)
+
+
+class MembershipRole(StrEnum):
+    """The role a membership records in a scope — scope_memberships.role.
+
+    The five installation roles plus `scope_admin` (CHY-256, migration 051).
+    Only `scope_admin` does anything: it manages the members of the scope and
+    of every scope below it (kernel/scopes.py, may_manage_members). It is not
+    admin of the installation and gives no other right — gate decisions, roles,
+    periods and the audit log follow `Role`. The other five are recorded and
+    have no effect yet; what they mean is CHY-243. `admin` in a membership in
+    particular manages nothing: the value existed before the right did, and
+    nobody is handed a right in silence.
+
+    Not ranked, unlike `Role`: a scope admin is not "above" a reviewer in the
+    scope, they do a different thing.
+    """
+
+    SCOPE_ADMIN = "scope_admin"  # manages the members of this scope and below
+    CONSUMER = "consumer"
+    CONTRIBUTOR = "contributor"
+    REVIEWER = "reviewer"
+    ARCHITECT = "architect"
+    ADMIN = "admin"
+
 
 #: Authentik group → role. Plural of the role name, so a new role brings its
 #: own group and the two cannot disagree.

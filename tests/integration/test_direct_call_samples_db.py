@@ -62,9 +62,11 @@ async def _draw(pool, scope: UUID, who) -> UUID:
 
 
 async def _judge(pool, system_pool, who, sample_id: UUID, verdict="objected", reason=None):
-    return await orchestration.judge_sample(
+    # The sample, as these tests read it; who gave the verdict in relation to
+    # the result (`self_approved`, CHY-275) is tests/integration/test_who_decides_db.py.
+    return (await orchestration.judge_sample(
         pool, who, sample_id, ReviewSampleVerdict(verdict=verdict, reason=reason),
-        placeholders=_engine(pool, system_pool).placeholders)
+        placeholders=_engine(pool, system_pool).placeholders)).sample
 
 
 async def _purge(system_pool) -> dict[str, int]:
@@ -217,8 +219,10 @@ async def test_a_verdict_once_from_reviewer_up_audited(
         "WHERE action = 'direct_call.sample_reviewed' AND target_ref = $1",
         f"direct_call_sample:{sample_id}")
     assert entry["actor_id"] == reviewer.id
+    # The reviewer did not make the call: no self-approval (CHY-275).
     assert entry["payload"] == {"scope_id": str(scope), "task_type": "summarize",
-                                "verdict": "objected"}
+                                "verdict": "objected", "reason_given": False,
+                                "self_approved": False}
 
 
 async def test_a_technical_account_does_not_judge(pool, system_pool, scope, people):  # noqa: F811

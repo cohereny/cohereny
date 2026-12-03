@@ -26,6 +26,7 @@ from contexts.orchestration.graph import (
     Node,
     UnknownNodeInEdge,
     back_edges,
+    join_warnings,
     sub_workflow_cycles,
     validate,
 )
@@ -175,6 +176,7 @@ class TestLoopLimit:
 # ── nothing leaves unreviewed ─────────────────────────────────────────────────
 
 class TestReviewCoverage:
+    @pytest.mark.req("REQ-GATE-001")
     def test_a_branch_that_bypasses_the_review_is_refused(self):
         """The case the weaker reading of the rule misses.
 
@@ -225,6 +227,80 @@ class TestReviewCoverage:
         graph, n = _minimal()
         graph = Graph(graph.nodes, [*graph.edges, _e(n["call"], n["ctx"], loop_limit=2)])
         assert validate(graph) == []
+
+
+# ── a join that may never fire (CHY-325) ──────────────────────────────────────
+
+class TestJoinWarnings:
+    """A `wait_all` join one of whose branches may not be taken (R2-01).
+
+    Such a join may never fire, and a run whose tokens wait at it ends as
+    `failed` (runner.plan). A warning, not a refusal: whether two guards can
+    hold together is a question about the data, which the graph cannot answer
+    — two guards that both hold make the same shape a correct parallel split.
+    """
+
+    def _split_join(self, policy: str = "wait_all", *, guarded_left: bool = True):
+        """compose → summarize → split, two branches into a join → approve."""
+        ctx = _n("compose", "context_compose")
+        call = _n("summarize", "llm_call")
+        left, right = _n("left", "tool_call"), _n("right", "tool_call")
+        join = Node(id=uuid4(), node_ref="join", node_type="join_gateway", join_policy=policy)
+        review = _n("approve", "human_review")
+        guard = {"field": "x", "op": "eq", "value": 1} if guarded_left else None
+        edges = [_e(ctx, call),
+                 Edge(id=uuid4(), source=call.id, target=left.id, condition=guard),
+                 Edge(id=uuid4(), source=call.id, target=right.id,
+                      label="default" if guarded_left else None),
+                 _e(left, join), _e(right, join), _e(join, review)]
+        return Graph([ctx, call, left, right, join, review], edges), \
+            {"ctx": ctx, "call": call, "join": join, "review": review}
+
+    @pytest.mark.req("REQ-RUN-008")
+    def test_a_branch_behind_a_guard_is_warned_about(self):
+        graph, _ = self._split_join()
+        warnings = join_warnings(graph)
+        assert [(w.rule, w.node_ref) for w in warnings] == [("join_may_never_fire", "join")]
+        assert "summarize → left" in warnings[0].message
+
+    @pytest.mark.req("REQ-RUN-008")
+    def test_a_back_edge_into_the_join_is_warned_about(self):
+        """On the second lap only the back edge arrives."""
+        graph, n = self._split_join(guarded_left=False)
+        graph = Graph(graph.nodes, [*graph.edges, _e(n["review"], n["join"], loop_limit=2)])
+        assert [w.rule for w in join_warnings(graph)] == ["join_may_never_fire"]
+
+    def test_it_does_not_refuse_activation(self):
+        """The shape is a warning: `validate`, which activation runs, is silent."""
+        graph, _ = self._split_join()
+        assert validate(graph) == []
+
+    def test_a_plain_fork_into_the_join_is_fine(self):
+        """Counter-probe: both branches are always taken."""
+        graph, _ = self._split_join(guarded_left=False)
+        assert join_warnings(graph) == []
+
+    def test_a_guard_before_the_fork_is_fine(self):
+        """Counter-probe: a guard every branch passes through holds or fails
+        for all of them together, and the join waits for nothing that cannot
+        come."""
+        graph, n = self._split_join(guarded_left=False)
+        gate = _n("check", "tool_call")
+        edges = [e for e in graph.edges if e.target != n["call"].id]
+        edges += [_e(n["ctx"], gate), Edge(id=uuid4(), source=gate.id, target=n["call"].id,
+                                           condition={"field": "x", "op": "eq", "value": 1})]
+        assert join_warnings(Graph([*graph.nodes, gate], edges)) == []
+
+    def test_a_loop_around_the_whole_split_is_fine(self):
+        """Counter-probe: a back edge that feeds every branch alike."""
+        graph, n = self._split_join(guarded_left=False)
+        graph = Graph(graph.nodes, [*graph.edges, _e(n["review"], n["ctx"], loop_limit=2)])
+        assert join_warnings(graph) == []
+
+    def test_a_join_that_fires_on_any_branch_is_fine(self):
+        """Counter-probe: only `wait_all` waits for every branch."""
+        graph, _ = self._split_join("wait_any")
+        assert join_warnings(graph) == []
 
 
 # ── across workflows ──────────────────────────────────────────────────────────

@@ -1,0 +1,228 @@
+# What kind of record each database table holds, as the supplier suggests it (CHY-298).
+# The customer decides which records are GxP-relevant and which are raw data for
+# their use (PIC/S PI 041-1 §9.1.5, FDA Part 11 Scope and Application III.B.2); this
+# is where they start. One entry per table of kernel/retention.py INVENTORY —
+# tests/test_gxp_docs.py fails for a table without one, and for an entry whose table
+# is gone. `kinds` lists the kinds in the order the document explains them.
+kinds:
+  audit:
+    en: audit trail
+    de: Audit-Trail
+  decision:
+    en: decision record
+    de: Entscheidungsaufzeichnung
+  run:
+    en: run record
+    de: Laufaufzeichnung
+  configuration:
+    en: configuration
+    de: Konfiguration
+  account:
+    en: accounts and permissions
+    de: Konten und Berechtigungen
+  measurement:
+    en: measurement
+    de: Messung
+  pilot:
+    en: retiring pilot
+    de: auslaufender Pilot
+  technical:
+    en: technical
+    de: technisch
+tables:
+  workflow_runs:
+    kind: run
+    en: >-
+      One row per workflow run: who started it, which workflow version, status, input, result,
+      times.
+    de: >-
+      Eine Zeile je Workflow-Lauf: wer ihn gestartet hat, welche Workflow-Fassung, Status,
+      Eingabe, Ergebnis, Zeiten.
+  node_executions:
+    kind: run
+    en: >-
+      Each step of a run: node, round, status, input, output, model used, times, and the review
+      level at a gate.
+    de: >-
+      Jeder Schritt eines Laufs: Knoten, Runde, Status, Eingabe, Ausgabe, benutztes Modell,
+      Zeiten und an einem Gate die Prüfstufe.
+  loop_counters:
+    kind: run
+    en: How often a run took each loop edge.
+    de: Wie oft ein Lauf jede Schleifenkante genommen hat.
+  review_samples:
+    kind: decision
+    en: Passes of sample gates drawn for review, with verdict and reason.
+    de: >-
+      Zur Prüfung gezogene Durchläufe von Stichproben-Gates, mit Urteil und Begründung.
+  direct_call_samples:
+    kind: decision
+    en: >-
+      Direct model calls drawn for review: prompt and answer with placeholders, verdict, reason.
+    de: >-
+      Zur Prüfung gezogene direkte Modellaufrufe: Prompt und Antwort mit Platzhaltern, Urteil,
+      Begründung.
+  review_votes:
+    kind: decision
+    en: >-
+      One decision per person and gate: approved or rejected, reason, time, the review area
+      voted for and the checksum of the input decided on. In GxP mode an electronic signature:
+      name, username and role of the signer, the meaning fixed on the gate, and the sign-in made
+      for it.
+    de: >-
+      Eine Entscheidung je Person und Gate: freigegeben oder abgelehnt, Begründung, Zeit, der
+      Prüfbereich, für den abgestimmt wurde, und die Prüfsumme der entschiedenen Eingabe. Im
+      GxP-Modus eine elektronische Unterschrift: Name, Benutzername und Rolle der
+      unterschreibenden Person, die am Gate festgelegte Bedeutung und die Anmeldung dafür.
+  signing_requests:
+    kind: decision
+    en: >-
+      In GxP mode, a person's request to sign one decision at a gate pass, made before signing
+      in again: the decision, the checksum of the input, when it was made and until when it
+      holds. Goes with the run's trace.
+    de: >-
+      Im GxP-Modus die Anforderung einer Person, eine Entscheidung an einem Gate-Durchlauf zu
+      unterschreiben, gestellt vor der Neuanmeldung: die Entscheidung, die Prüfsumme der
+      Eingabe, wann sie gestellt wurde und bis wann sie gilt. Geht mit der Spur des Laufs.
+  pii_mappings:
+    kind: run
+    en: What each placeholder of a run stands for, encrypted.
+    de: Wofür jeder Platzhalter eines Laufs steht, verschlüsselt.
+  workflow_run_documents:
+    kind: run
+    en: Documents of a run as text, with name, size, pages and what was found.
+    de: >-
+      Dokumente eines Laufs als Text, mit Name, Größe, Seiten und Fundstellen.
+  workflow_definitions:
+    kind: configuration
+    en: >-
+      Workflow versions: status, risk class, and the checksum of a released graph.
+    de: >-
+      Workflow-Fassungen: Status, Risikoklasse und die Prüfsumme eines freigegebenen Graphen.
+  workflow_nodes:
+    kind: configuration
+    en: The nodes of a workflow version.
+    de: Die Knoten einer Workflow-Fassung.
+  workflow_connections:
+    kind: configuration
+    en: The edges of a workflow version.
+    de: Die Kanten einer Workflow-Fassung.
+  pilot_runs:
+    kind: pilot
+    en: Runs of the LangGraph pilots.
+    de: Läufe der LangGraph-Piloten.
+  transparency_records:
+    kind: pilot
+    en: Which model answered in a pilot run, and that the user was told.
+    de: >-
+      Welches Modell in einem Pilotlauf geantwortet hat, und dass die Nutzerin oder der Nutzer
+      informiert wurde.
+  run_coverage:
+    kind: pilot
+    en: Which questions of the question bank a pilot run covered.
+    de: Welche Fragen des Fragenkatalogs ein Pilotlauf abgedeckt hat.
+  question_bank:
+    kind: pilot
+    en: The question bank of the study pilot.
+    de: Der Fragenkatalog des Studienpiloten.
+  workflow_configs:
+    kind: pilot
+    en: 'The configuration of the pilots: which model answers at which tier.'
+    de: >-
+      Die Konfiguration der Piloten: welches Modell auf welcher Stufe antwortet.
+  feedback_events:
+    kind: run
+    en: Ratings and comments on results. Nothing writes it yet (CHY-40).
+    de: >-
+      Bewertungen und Kommentare zu Ergebnissen. Noch schreibt nichts hinein (CHY-40).
+  learning_proposals:
+    kind: configuration
+    en: >-
+      Proposed changes from the learning loop. Nothing writes it yet (CHY-40).
+    de: >-
+      Änderungsvorschläge aus der Lernschleife. Noch schreibt nichts hinein (CHY-40).
+  benchmark_runs:
+    kind: measurement
+    en: Benchmark runs.
+    de: Benchmark-Läufe.
+  benchmark_measurements:
+    kind: measurement
+    en: Single measurements of a benchmark run.
+    de: Einzelne Messungen eines Benchmark-Laufs.
+  benchmark_reports:
+    kind: measurement
+    en: Reports of benchmark runs.
+    de: Berichte über Benchmark-Läufe.
+  context_blocks:
+    kind: configuration
+    en: 'Context blocks in every version: content, type, scope, status, author.'
+    de: 'Kontextblöcke in jeder Fassung: Inhalt, Typ, Bereich, Status, Autor.'
+  governance_keys:
+    kind: technical
+    en: The keys governance blocks may use, filled by migrations.
+    de: >-
+      Die Schlüssel, die Governance-Blöcke verwenden dürfen, von Migrationen gefüllt.
+  audit_log:
+    kind: audit
+    en: 'The audit trail: one entry per event, see the event catalog.'
+    de: 'Der Audit-Trail: ein Eintrag je Ereignis, siehe Ereigniskatalog.'
+  audit_chain:
+    kind: audit
+    en: >-
+      The hash chain over the audit trail: one link per entry with the hash of the link before,
+      written by the database when the entry's transaction commits (migration 055). `cc verify`
+      recomputes it.
+    de: >-
+      Die Hash-Kette über den Audit-Trail: ein Glied je Eintrag mit dem Hash des Glieds davor,
+      von der Datenbank geschrieben, wenn die Transaktion des Eintrags committet (Migration
+      055). `cc verify` rechnet sie nach.
+  actors:
+    kind: account
+    en: >-
+      Accounts: subject at the identity provider, display name, role, whether it is a technical
+      account, anonymization, and the last request to Cohereny, to within an hour.
+    de: >-
+      Konten: Kennung beim Identity Provider, Anzeigename, Rolle, ob technisches Konto,
+      Anonymisierung und die letzte Anfrage an Cohereny, auf eine Stunde genau.
+  scope_memberships:
+    kind: account
+    en: Roles of accounts in scopes, with grant and revocation.
+    de: Rollen von Konten in Bereichen, mit Vergabe und Widerruf.
+  review_areas:
+    kind: configuration
+    en: Review areas of a scope that vote at gates.
+    de: Prüfbereiche eines Bereichs, die an Gates abstimmen.
+  review_area_members:
+    kind: account
+    en: Members of review areas, with grant and revocation.
+    de: Mitglieder von Prüfbereichen, mit Vergabe und Widerruf.
+  scope_nodes:
+    kind: configuration
+    en: 'Scopes: path, type, name, parent.'
+    de: 'Bereiche: Pfad, Typ, Name, übergeordneter Bereich.'
+  direct_call_risk_classes:
+    kind: configuration
+    en: >-
+      Each classification of direct model calls in a scope; the newest applies.
+    de: >-
+      Jede Einstufung direkter Modellaufrufe in einem Bereich; die neueste gilt.
+  gxp_mode_requests:
+    kind: decision
+    en: Requests to switch on GxP mode.
+    de: Anfragen, den GxP-Modus einzuschalten.
+  gxp_mode_approvals:
+    kind: decision
+    en: Confirmations of those requests by a second account.
+    de: Bestätigungen dieser Anfragen durch ein zweites Konto.
+  gxp_mode_withdrawals:
+    kind: decision
+    en: Requests withdrawn before confirmation, with reason.
+    de: Vor der Bestätigung zurückgezogene Anfragen, mit Begründung.
+  retention_policies:
+    kind: configuration
+    en: Retention periods set for the installation or a scope.
+    de: Aufbewahrungsfristen der Installation oder eines Bereichs.
+  schema_migrations:
+    kind: technical
+    en: Which migrations ran, written by the migration runner.
+    de: Welche Migrationen gelaufen sind, vom Migrationslauf geschrieben.

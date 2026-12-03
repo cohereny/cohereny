@@ -24,6 +24,7 @@ import api.v1.audit as audit_api
 from api.deps import CurrentUser, require_auth
 from api.main import app
 from kernel.audit import ACTION_ACTOR_ANONYMIZED, target_ref, write_audit
+from kernel.audit_events import EVENTS, Actor, Event
 from kernel.errors import AccessDenied
 from kernel.access import ResolvedActor, require
 from kernel.identity import resolve_actor
@@ -50,10 +51,16 @@ def _entry(**overrides) -> dict:
 
 
 def _make_pool(role="admin", rows=None) -> MagicMock:
-    """Thin wrapper over the shared double so the tests below stay readable."""
+    """Thin wrapper over the shared double so the tests below stay readable.
+
+    The rows answer the query on audit_log; the name lookups that follow it
+    since CHY-286 find nothing, so an entry comes back with its ids and no
+    names. The names have their tests in tests/test_audit_search.py.
+    """
+    entries = rows if rows is not None else []
     return make_pool(
         actor=None if role is None else actor_row(_ACTOR_ID, role),
-        fetch=rows if rows is not None else [],
+        fetch=lambda sql, *args: entries if "FROM audit_log" in sql else [],
     )
 
 
@@ -102,14 +109,18 @@ class TestMigration:
 
 # ── Write path ────────────────────────────────────────────────────────────────
 
+# An entry the event catalog describes (CHY-298): write_audit checks it before
+# the INSERT, so these tests of the write path give it one that passes.
+_BLOCK_CREATED = {"action": "block.created", "actor_id": _ACTOR_ID, "target": "block:abc",
+                  "payload": {"version": 1, "block_type": "prompt", "scope_id": "s"}}
+
+
 class TestWriteAudit:
     @pytest.mark.asyncio
     async def test_writes_and_returns_id(self):
         conn = MagicMock()
         conn.fetchval = AsyncMock(return_value=_ENTRY_ID)
-        result = await write_audit(
-            conn, action="block.created", actor_id=_ACTOR_ID, target="block:abc"
-        )
+        result = await write_audit(conn, **_BLOCK_CREATED)
         assert result == _ENTRY_ID
 
     @pytest.mark.asyncio
@@ -117,14 +128,16 @@ class TestWriteAudit:
         """The entry must share the transaction with the change it records."""
         conn = MagicMock()
         conn.fetchval = AsyncMock(return_value=_ENTRY_ID)
-        await write_audit(conn, action="block.created")
+        await write_audit(conn, **_BLOCK_CREATED)
         conn.fetchval.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_missing_payload_becomes_empty_object_not_null(self):
+    async def test_missing_payload_becomes_empty_object_not_null(self, monkeypatch):
+        # No action of the catalog has an empty payload; one is declared here.
+        monkeypatch.setitem(EVENTS, "test.empty", Event(Actor.SYSTEM, ("test",)))
         conn = MagicMock()
         conn.fetchval = AsyncMock(return_value=_ENTRY_ID)
-        await write_audit(conn, action="block.created")
+        await write_audit(conn, action="test.empty", target="test:1")
         # JSON text since CHY-164: sent as $4::text::jsonb, parsed by Postgres.
         assert json.loads(conn.fetchval.call_args.args[-1]) == {}
 
@@ -134,7 +147,7 @@ class TestWriteAudit:
         conn = MagicMock()
         conn.fetchval = AsyncMock(side_effect=RuntimeError("db down"))
         with pytest.raises(RuntimeError):
-            await write_audit(conn, action="block.created")
+            await write_audit(conn, **_BLOCK_CREATED)
 
     def test_target_ref_format(self):
         uid = uuid4()
@@ -257,17 +270,23 @@ class TestReadEndpoint:
         finally:
             _cleanup()
 
-    def test_both_filters_at_once_is_refused(self):
-        pool = _make_pool(role="admin")
-        client = _client(pool)
-        try:
-            resp = client.get(
-                "/v1/audit-log",
-                params={"target": "block:abc", "actor_id": str(_ACTOR_ID)},
-            )
-            assert resp.status_code == 400
-        finally:
-            _cleanup()
+    def test_an_object_and_a_person_together_need_admin(self):
+        """Refused with 400 until CHY-286; now combined, at the bar of the person.
+
+        An object's history narrowed to one person is still a record of that
+        person — the reviewer who may read the object's history may not ask it.
+        """
+        for role, expected in (("reviewer", 403), ("admin", 200)):
+            pool = _make_pool(role=role)
+            client = _client(pool)
+            try:
+                resp = client.get(
+                    "/v1/audit-log",
+                    params={"target": "block:abc", "actor_id": str(_ACTOR_ID)},
+                )
+                assert resp.status_code == expected, (role, resp.text)
+            finally:
+                _cleanup()
 
     def test_role_is_checked_before_the_log_is_touched(self):
         """Otherwise timing would reveal whether an entity has entries at all."""
@@ -401,7 +420,7 @@ class TestAuthorAccess:
     """
 
     def _pool(self, role, is_author):
-        pool = make_pool(actor=actor_row(_ACTOR_ID, role), fetch=[_entry()])
+        pool = _make_pool(role=role, rows=[_entry()])
         pool.fetchval = AsyncMock(return_value=is_author)
         return pool
 
@@ -529,3 +548,26 @@ class TestHistoryFollowsTheObject:
             checks["workflow_run"].assert_not_awaited()
         finally:
             _cleanup()
+
+
+class TestBothReadersSelectTheRole:
+    """The column list is written twice in kernel/audit.py (CHY-285, migration
+    050): once for the page the endpoint serves, once for `entries_for`, which
+    four eyes reads inside a transaction. Pydantic would fill a missing
+    `actor_role` with None without a word, so this holds both to the column —
+    by syntax tree, docstrings skipped by position (CONVENTIONS.md §10).
+    """
+
+    @pytest.mark.parametrize("reader", ["read_entries", "entries_for"])
+    def test_the_select_names_actor_role(self, reader):
+        import ast
+
+        source = (Path(__file__).resolve().parents[1] / "kernel" / "audit.py").read_text(
+            encoding="utf-8")
+        fn = next(n for n in ast.parse(source).body
+                  if isinstance(n, ast.AsyncFunctionDef) and n.name == reader)
+        sql = " ".join(
+            node.value for stmt in fn.body[1:] for node in ast.walk(stmt)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str))
+        assert "SELECT" in sql, "the parser found no query"
+        assert "actor_role" in sql

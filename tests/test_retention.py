@@ -225,7 +225,8 @@ class TestChanging:
         (action, payload), = _audit(pool)
         assert action == ACTION_RETENTION_POLICY_CHANGED
         assert payload == {"retention_class": "run_content", "scope_id": str(_TEAM),
-                           "from_keep_days": None, "had_policy": False, "to_keep_days": 90}
+                           "from_keep_days": None, "had_policy": False, "to_keep_days": 90,
+                           "reason": None}
 
     def test_changing_the_installation_period_records_the_old_value(self):
         pool = _pool("admin", conn_rows=[{"keep_days": 30}, _stored("run_content", None, 60)])

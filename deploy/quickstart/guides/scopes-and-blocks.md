@@ -108,6 +108,11 @@ is not changed in place: the patch creates the next version as a draft, the curr
 stays live until the new one is approved. `GET /v1/blocks/{block_id}/history` shows every
 version, `GET /v1/audit-log?target=block:<id>` who did what.
 
+Say why with `"change_reason": "…"` next to the content: it is written into the audit entry
+of the new version and kept with it, so it takes no personal data — an e-mail address, a
+phone number or an IBAN in it is refused with `422`. In a scope in GxP mode a published
+block is not changed without one ([workflows](workflows.md#in-a-scope-in-gxp-mode)).
+
 ## What a model receives
 
 `POST /v1/compose` with a scope returns its blocks and those of every scope above it,

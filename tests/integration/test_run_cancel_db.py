@@ -82,7 +82,9 @@ async def test_at_the_gate_run_and_gate_end_cancelled_and_nobody_decided(
 
     entries = await _audit(system_pool, "workflow.run_cancelled", run_id)
     assert [e["payload"] for e in entries] == [
-        {"from_status": "awaiting_oversight", "nodes": ["approve"], "started_by_canceller": True}]
+        {"from_status": "awaiting_oversight", "nodes": ["approve"], "started_by_canceller": True,
+         # CHY-283: that a reason was given, not the reason.
+         "reason_given": True}]
     assert entries[0]["actor_id"] == (await resolve_actor(pool, people.starter)).id
 
 

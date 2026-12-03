@@ -171,7 +171,7 @@ def model(monkeypatch) -> list[dict]:
 async def _banking_shape(pool, scope) -> UUID:
     """CHY-177 way 1, reduced: the annual statement feeds the extraction, the bank
     statement has one edge, to the draft. Both end at the gate."""
-    workflow = await _definition(pool, scope, status="active")
+    workflow = await _definition(pool, scope)
     annual = await _node(pool, workflow, "annual", "document", document_name="jahresabschluss")
     statement = await _node(pool, workflow, "statement", "document", document_name="kontoauszug")
     extract = await _node(pool, workflow, "extract", "llm_call", task_type="extract_kpis",
@@ -183,6 +183,9 @@ async def _banking_shape(pool, scope) -> UUID:
     for source, target in ((annual, extract), (statement, draft),
                            (extract, review), (draft, review)):
         await _edge(pool, workflow, source, target)
+    # Released after the graph is built: since 052 the database refuses a node
+    # on a released workflow, also from a fixture.
+    await pool.execute("UPDATE workflow_definitions SET status = 'active' WHERE id = $1", workflow)
     return workflow
 
 

@@ -63,6 +63,7 @@ def _make_pool(caller_row=_DEFAULT, target_row=None, remaining_admins=1) -> Magi
 
     pool = MagicMock()
     pool.fetchrow = AsyncMock(return_value=caller_row)
+    pool.execute = AsyncMock(return_value="UPDATE 1")  # last_seen_at (CHY-288)
     pool.acquire = MagicMock(return_value=_AsyncCM(conn))
     pool._conn = conn  # exposed so tests can assert on the UPDATE
     return pool
@@ -285,6 +286,20 @@ class TestAnonymize:
             assert "is_anonymized = TRUE" in sql
             assert params[0] == ANONYMIZED_DISPLAY_NAME
             assert params[2] == _TARGET_ID
+        finally:
+            _cleanup()
+
+    @pytest.mark.req("REQ-ACCOUNT-001")
+    def test_the_last_request_goes_with_the_person(self):
+        """CHY-288: last_seen_at served the review of a usable account; an erased
+        one keeps no trace of when it was used. In the same UPDATE, so the
+        erasure and the clearing cannot part."""
+        pool = _make_pool(target_row=_target())
+        client = _make_client(pool)
+        try:
+            client.post(f"/v1/admin/actors/{_TARGET_ID}/anonymize")
+            sql = pool._conn.execute.call_args.args[0]
+            assert "last_seen_at = NULL" in sql and "is_anonymized = TRUE" in sql
         finally:
             _cleanup()
 

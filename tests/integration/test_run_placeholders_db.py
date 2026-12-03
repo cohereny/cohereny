@@ -79,11 +79,18 @@ def echo(monkeypatch) -> _Echo:
     return model
 
 
-async def _workflow(pool, scope: UUID) -> UUID:
-    """draft → revise → approve: two model calls, then a gate."""
+async def _workflow(pool, scope: UUID, risk_class: str | None = None,
+                    signature_meaning: str | None = None) -> UUID:
+    """draft → revise → approve: two model calls, then a gate.
+
+    `risk_class` is set at the insert: once released, the definition is frozen
+    (052) and a test can no longer classify it afterwards. The same holds for
+    the gate's `signature_meaning`, which GxP mode asks for (CHY-281)."""
+    # Built as a draft and released afterwards: since 052 the database refuses
+    # a node on a released workflow, also from a fixture.
     workflow = await pool.fetchval(
-        "INSERT INTO workflow_definitions (scope_id, name, status) VALUES ($1, 'it', 'active') "
-        "RETURNING id", scope)
+        "INSERT INTO workflow_definitions (scope_id, name, risk_class) VALUES ($1, 'it', $2) "
+        "RETURNING id", scope, risk_class)
     ids = {}
     for ref, node_type, mapping in (
         ("draft", "llm_call", {"prompt": "run.letter"}),
@@ -95,10 +102,14 @@ async def _workflow(pool, scope: UUID) -> UUID:
             "input_mapping) VALUES ($1, $2, $3, $4, $5::text::jsonb) RETURNING id",
             workflow, ref, node_type, "draft_reply" if node_type == "llm_call" else None,
             json.dumps(mapping))
+    if signature_meaning is not None:
+        await pool.execute("UPDATE workflow_nodes SET signature_meaning = $2 WHERE id = $1",
+                           ids["approve"], signature_meaning)
     for source, target in (("draft", "revise"), ("revise", "approve")):
         await pool.execute(
             "INSERT INTO workflow_connections (workflow_id, source_node_id, target_node_id) "
             "VALUES ($1, $2, $3)", workflow, ids[source], ids[target])
+    await pool.execute("UPDATE workflow_definitions SET status = 'active' WHERE id = $1", workflow)
     return workflow
 
 
@@ -111,8 +122,9 @@ def _engine(pool, system_pool) -> orchestration.Engine:
     )
 
 
-async def _start(pool, system_pool, scope: UUID, echo: _Echo, *, email: str, starter=None):
-    workflow = await _workflow(pool, scope)
+async def _start(pool, system_pool, scope: UUID, echo: _Echo, *, email: str, starter=None,
+                 signature_meaning: str | None = None):
+    workflow = await _workflow(pool, scope, signature_meaning=signature_meaning)
     engine = _engine(pool, system_pool)
     return await orchestration.start_workflow_run(
         pool, starter or caller("contributor"), workflow,
@@ -321,4 +333,8 @@ class TestResolving:
         assert await _tables_holding(owner_pool, echo.name) == {}
         gate = next(n for n in (await _resolve(pool, people.reviewer, run_id)).nodes
                     if n.node_ref == "approve")
-        assert gate.error_message == f"Nicht die Akte von {echo.name}"
+        # Kept with the gate as its output, not as an error: a rejection is a
+        # decision (CHY-328). Resolved like every other output.
+        assert gate.status == "complete" and gate.error_message is None
+        assert gate.output == {"decision": "rejected",
+                               "reason": f"Nicht die Akte von {echo.name}"}

@@ -80,6 +80,26 @@ class TestGroupsClaim:
         assert CurrentUser(sub="s", username="u").groups is None
 
 
+class TestNameClaim:
+    """The full name a signature in GxP mode shows (CHY-281)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.req("REQ-GATE-007")
+    async def test_the_name_claim_is_the_full_name(self):
+        user = await _auth_with({"sub": "s1", "preferred_username": "rita",
+                                 "name": "Rita Reviewer"})
+        assert (user.username, user.full_name) == ("rita", "Rita Reviewer")
+
+    @pytest.mark.asyncio
+    async def test_without_it_there_is_none_and_never_the_username(self):
+        """The username in its place would be a manifestation that is no name."""
+        assert (await _auth_with({"sub": "s1", "preferred_username": "rita"})).full_name is None
+
+    @pytest.mark.asyncio
+    async def test_a_name_that_is_not_text_is_none(self):
+        assert (await _auth_with({"sub": "s1", "name": ["Rita"]})).full_name is None
+
+
 # ── The shared pool double ────────────────────────────────────────────────────
 
 class TestPoolDouble:

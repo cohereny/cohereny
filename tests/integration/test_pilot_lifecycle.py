@@ -82,6 +82,32 @@ async def test_a_run_the_process_lost_is_cancelled_as_failed_and_audited(pool, s
     assert await _audited(pool, ACTION_PILOT_RUN_CANCELLED, run_id) == 1
 
 
+@pytest.mark.req("REQ-RUN-007")
+@pytest.mark.parametrize("status", ["pending", "awaiting_oversight"])
+async def test_one_delete_ends_a_run_the_process_lost_in_any_unfinished_state(
+        pool, system_pool, status):
+    """R9-07 (CHY-326): `pending` without a thread answered 409 and stayed for
+    good; `awaiting_oversight` after a restart was set back to `running` by the
+    first DELETE and needed a second. Either way the run kept its content, as
+    the purge reaches only finished pilot runs. One DELETE ends it now — as
+    `failed`, with no oversight decision on record and no gate left open."""
+    owner = caller("contributor")
+    run_id = await _run(system_pool, (await resolve_actor(pool, owner)).id, status)
+    await system_pool.execute(
+        "UPDATE pilot_runs SET oversight_pending = $2 WHERE id = $1",
+        run_id, status == "awaiting_oversight")
+
+    outcome = await service.cancel_or_delete(pool, owner, run_id, registry=RunRegistry())
+
+    assert outcome == "cancelled"
+    row = await system_pool.fetchrow(
+        "SELECT status, oversight_pending, oversight_decision, completed_at "
+        "FROM pilot_runs WHERE id = $1", run_id)
+    assert row["status"] == "failed" and row["completed_at"] is not None
+    assert row["oversight_pending"] is False and row["oversight_decision"] is None
+    assert await _audited(pool, ACTION_PILOT_RUN_CANCELLED, run_id) == 1
+
+
 async def test_of_two_decisions_at_the_gate_the_second_finds_no_run_there(pool, system_pool):
     """CHY-321: the write names the state it expects. Two decisions sent at once
     both passed the status check, and the second overwrote the first; now the

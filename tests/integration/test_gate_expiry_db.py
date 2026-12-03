@@ -69,26 +69,31 @@ async def _edge(pool, workflow: UUID, source: UUID, target: UUID, *, escalation=
 
 
 async def _workflow(pool, scope: UUID, *, limit: Limit = NO_LIMIT, higher=False,
-                    status: str = "active") -> UUID:
-    """check [→ escalation → higher]. `check` is the entry and the gate."""
+                    status: str = "active", risk_class: str | None = None) -> UUID:
+    """check [→ escalation → higher]. `check` is the entry and the gate.
+
+    Built as a draft and released afterwards, the risk class set at creation:
+    since 052 the database refuses a node on a released workflow and a changed
+    risk class on one, also from a fixture.
+    """
     workflow = await pool.fetchval(
-        "INSERT INTO workflow_definitions (scope_id, name, status) VALUES ($1, 'it', $2) "
-        "RETURNING id", scope, status)
+        "INSERT INTO workflow_definitions (scope_id, name, risk_class) VALUES ($1, 'it', $2) "
+        "RETURNING id", scope, risk_class)
     check = await _gate(pool, workflow, "check", "approver", limit)
     if higher:
         top = await _gate(pool, workflow, "higher", "four_eyes")
         await _edge(pool, workflow, check, top, escalation=True)
+    await pool.execute("UPDATE workflow_definitions SET status = $2 WHERE id = $1", workflow, status)
     return workflow
 
 
 async def _classified(owner_pool, scope: UUID, workflow: UUID) -> UUID:
-    """An internal scope and a limited workflow: the minimum is one approver,
-    so one approval releases the gate as drawn (CHY-223). Left unclassified,
-    scope and workflow would ask for four eyes."""
+    """An internal scope — with a limited workflow (`risk_class="limited"` at
+    creation) the minimum is one approver, so one approval releases the gate as
+    drawn (CHY-223). Left unclassified, scope and workflow would ask for four
+    eyes."""
     await owner_pool.execute(
         "UPDATE scope_nodes SET privacy_level = 'internal' WHERE id = $1", scope)
-    await owner_pool.execute(
-        "UPDATE workflow_definitions SET risk_class = 'limited' WHERE id = $1", workflow)
     return workflow
 
 
@@ -128,6 +133,7 @@ async def _audit(pool, action: str, run_id: UUID) -> list[dict]:
 
 # ── the time limit ────────────────────────────────────────────────────────────
 
+@pytest.mark.req("REQ-GATE-005")
 async def test_past_its_time_limit_a_rejecting_gate_ends_the_run_expired(
         pool, system_pool, owner_pool, scope):
     workflow = await _workflow(pool, scope, limit=(DAY, "reject"))
@@ -180,6 +186,7 @@ async def test_a_dry_run_counts_and_changes_nothing(pool, system_pool, owner_poo
 
 # ── escalation ────────────────────────────────────────────────────────────────
 
+@pytest.mark.req("REQ-GATE-005")
 async def test_an_escalating_gate_hands_the_run_to_the_higher_gate(
         pool, system_pool, owner_pool, scope):
     workflow = await _workflow(pool, scope, limit=(DAY, "escalate"), higher=True)
@@ -234,7 +241,7 @@ async def test_approval_at_a_gate_whose_only_edge_escalates_completes_the_run(
     """The case `excluding` exists for, through the service: before it, this
     approval failed the run — a guarded edge that did not hold, no default."""
     workflow = await _classified(owner_pool, scope, await _workflow(
-        pool, scope, limit=(DAY, "escalate"), higher=True))
+        pool, scope, limit=(DAY, "escalate"), higher=True, risk_class="limited"))
     run_id = await _at_the_gate(pool, system_pool, workflow, waited=timedelta(hours=1),
                                 owner_pool=owner_pool)
 
@@ -317,13 +324,15 @@ async def test_an_expired_run_is_purged_like_a_finished_one(pool, system_pool, o
 
 # ── a person was faster ───────────────────────────────────────────────────────
 
+@pytest.mark.req("REQ-GATE-005")
 async def test_a_decision_that_came_first_wins(pool, system_pool, owner_pool, scope,
                                                people):  # noqa: F811
     """The command finds the gate, then a reviewer decides, then the command
     acts on what it found. Checked again under the run's lock, the decision
     stands and nothing is expired."""
     workflow = await _classified(owner_pool, scope,
-                                 await _workflow(pool, scope, limit=(DAY, "reject")))
+                                 await _workflow(pool, scope, limit=(DAY, "reject"),
+                                                 risk_class="limited"))
     run_id = await _at_the_gate(pool, system_pool, workflow, waited=2 * DAY,
                                 owner_pool=owner_pool)
     async with system_pool.acquire() as conn:

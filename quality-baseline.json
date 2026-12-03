@@ -12,21 +12,23 @@
   "boundary_inward_only": 3,
   "boundary_kernel_uses_nothing": 0,
   "codespell": 41,
-  "coverage_percent": 91.0,
-  "planned_operations": 9,
+  "coverage_percent": 91.4,
+  "planned_operations": 7,
+  "planned_requirements": 7,
+  "requirement_markers": 24,
   "ruff": {
-    "ARG": 25,
+    "ARG": 19,
     "ASYNC": 0,
     "B": 0,
     "C90": 3,
     "EM": 10,
     "N": 0,
-    "PL": 61,
+    "PL": 62,
     "RUF": 5,
-    "S": 11,
+    "S": 13,
     "SIM": 0,
     "TRY": 11,
     "UP": 6
   },
-  "unused_actor": 16
+  "unused_actor": 13
 }

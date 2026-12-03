@@ -207,8 +207,20 @@ hat ein fehlendes Recht gefunden.
 - **Werkzeuge, deren Ausgabe in eine Grundlinie eingeht, werden exakt gepinnt**
   (`ruff==`, nicht `ruff>=`). Ein Ratchet vergleicht über die Zeit; das bedeutet nur etwas,
   solange das Lineal gleich bleibt
+- **Eine neue Verbindung nach außen steht in der Systembeschreibung** (CHY-297): eine
+  Einstellung, die eine Adresse nennt, und jedes Modul, das eine Verbindung öffnet, bekommt
+  ihren Eintrag in `gxp/system.yaml`; danach `python scripts/gxp_docs.py --write`. Der Kunde
+  setzt seine Firewall nach dieser Tabelle, und „keine Daten an externe Dienste“ ist nur so
+  viel wert wie ihre Vollständigkeit
+- **Ein Modellaufruf trägt nur den Aufruf** (CHY-300): Nachrichten, Modellname,
+  Längengrenze, JSON-Format — keine Auswahlparameter, keine Werkzeuge; das Gateway wird nur
+  für `/chat/completions` aufgerufen, und keine Abhängigkeit trainiert ein Modell. Wer daran
+  etwas ändert, ändert die Zweckbestimmung (`gxp/intended-use.md` §4.2, §5) im selben Commit
 
-*Prüfstelle:* **Ratchet** · **Test** für die `https://`-Vorgaben · Rückstand: CHY-96
+*Prüfstelle:* **Ratchet** · **Test** für die `https://`-Vorgaben · **Test**
+`tests/test_gxp_system_description.py` (Einstellungen und Aufrufstellen gegen die
+Verbindungstabelle) · **Test** `tests/test_gxp_intended_use.py` (Rumpf eines Aufrufs,
+Gateway-Pfade, Abhängigkeiten) · Rückstand: CHY-96
 
 ---
 
@@ -278,6 +290,11 @@ prüfen  →  sperren  →  ändern  →  protokollieren  →  committen  →  i
 - **Rechteprüfung vor der Transaktion.** Sonst hält eine Sperre für jemanden, der nicht darf
 - **Zustandsänderung und Audit-Eintrag in derselben Transaktion. Ausnahmslos.** Sonst
   überlebt die Änderung und der Nachweis nicht
+- **Ein Audit-Eintrag steht im Ereigniskatalog** (`kernel/audit_events.py`, CHY-298): eine neue
+  Aktion, ein neues Feld, ein anderer Akteur oder ein anderes Ziel braucht dort den Eintrag mit
+  Bedeutung auf Englisch und Deutsch. `write_audit` weist ab, was der Katalog nicht beschreibt,
+  und `python scripts/gxp_docs.py --write` schreibt den Katalog neu in die GxP-Unterlagen
+  (`gxp/`) — sonst stünde dort ein Audit-Trail, den es so nicht gibt
 - **Cache-Invalidierung nach dem Commit.** Ein Redis-Ausfall darf keine bereits korrekte
   Freigabe zurücknehmen. Ein veralteter Cache ist der einzige der vier Fehler, den man
   tragen kann
@@ -305,7 +322,9 @@ prüfen  →  sperren  →  ändern  →  protokollieren  →  committen  →  i
 *Prüfstelle:* **Review** · Begründung in arc42 §8.10 · **`tests/test_jsonb_parameters.py`**
 (kein `$n::jsonb` in den Schreibern) · **`tests/integration/test_jsonb_lands_as_objects.py`**
 (`jsonb_typeof` nach jedem Schreibweg) · **`tests/test_migrations_forward_only.py`** (jede
-Migration gegen ihre Zeile in `migrations/CHECKSUMS`)
+Migration gegen ihre Zeile in `migrations/CHECKSUMS`) · **`tests/test_audit_events.py`** (jede
+Aktion, jede Aufrufstelle und jeder SQL-Weg gegen den Ereigniskatalog) ·
+**`tests/test_gxp_docs.py`** (die Unterlagen sind, was der Code schreibt)
 
 ---
 
@@ -411,6 +430,32 @@ hat das jedes Mal mindestens einen Test entlarvt, der nichts absicherte.
 *Prüfstelle:* **Test** · Akzeptanzkriterien an jedem Ticket (CHY-102) · Gegenproben im MR
 belegt
 
+### Anforderungen mit Rückverfolgung (CHY-294)
+
+**Wer eine geschützte Funktion ändert, legt die Anforderung an oder ändert sie.** Die
+GxP-kritischen Funktionen — Audit-Trail, Gate, Rollen, Aufbewahrung, Ersetzung von
+Bezeichnern, GxP-Modus — haben ihre Anforderungen in `requirements/<funktion>.yaml`: je
+Datensatz eine ID (`REQ-GATE-001`, nie neu vergeben), ein Satz auf Englisch und Deutsch, was
+das System **tut** oder verweigert, die Norm, das Design (`ADR-NNN`, `migration NNN`,
+`module <pfad>` — ein Ticket allein zählt nicht) und ein Status. Der Test mit vorgeführtem
+Fehlerfall trägt `@pytest.mark.req("REQ-GATE-001")`; die Anforderung nennt ihre Tests nicht,
+die Tests zeigen auf sie. `python scripts/requirements.py --write` erzeugt `REQUIREMENTS.md`
+und `REQUIREMENTS.de.md`, beide werden committet.
+
+Ein MR, der eine solche Funktion anfasst, bringt mit: den Datensatz (neu `active`, oder ein
+`planned` auf `active` gesetzt), den Marker am Test, die neu erzeugten Dateien und die Zeile
+`Requirements: …` in der Beschreibung (Vorlage `.gitlab/merge_request_templates/default.md`
+im selbst betriebenen GitLab).
+Eine Funktion **ohne** Datensatz ist kein CI-Fehler — die Regeln binden nur, was in
+`requirements/` steht; so kann die Prüfung vom ersten Tag an hart sein, ohne jemanden zu
+blockieren. Die Zahl der `planned`-Anforderungen ist ein Ratchet: sie darf nicht wachsen,
+ohne dass der MR die Anhebung der Grundlinie begründet.
+
+*Prüfstelle:* **Test** (`tests/test_requirements.py`: Schema, beide Richtungen, Design
+existiert, erzeugte Dateien aktuell, Zählgrenze) · **Ratchet** (`planned_requirements`,
+`requirement_markers`) · **Review** dafür, dass der Satz sagt, was das System tut, und dass
+eine geänderte Funktion ihre Anforderung mitbringt
+
 ---
 
 ## 10 — Dokumentation im Code
@@ -457,8 +502,15 @@ belegt
   geschlossen; spätere Commits hängen unverbunden am Branch
 - **Wird eine Grundlinie angehoben, steht die Begründung im MR.** Der Sinn der Prüfung ist,
   dass diese Möglichkeit auffällt
+- **Ein neuer CI-Job und ein geändertes Verfahren stehen im QM-Handbuch** (CHY-292): ein Job
+  in `.gitlab-ci.yml` bekommt seine Worte in `gxp/quality.yaml` (`jobs`), ein Verfahren, das
+  beschrieben, eingeplant oder aufgegeben wird, seinen Stand dort (`procedures`); danach
+  `python scripts/gxp_docs.py --write`. Kunden bewerten den Lieferanten nach diesem Handbuch,
+  und ein Handbuch, das eine Prüfung nennt, die es nicht mehr gibt, ist genau die
+  dokumentierte Absicherung, die nicht wirkt
 
-*Prüfstelle:* **Review** · **Ratchet** meldet Anhebungen sichtbar
+*Prüfstelle:* **Review** · **Ratchet** meldet Anhebungen sichtbar · **Test**
+`tests/test_gxp_quality_manual.py` (Jobs, Regeln und Verfahren gegen das QM-Handbuch)
 
 ---
 
@@ -556,6 +608,29 @@ Damit niemand sie neu verhandelt:
 ---
 
 ## Änderungen an diesem Dokument
+
+**17.11.2026** — §11 *Ein neuer CI-Job und ein geändertes Verfahren stehen im QM-Handbuch*
+(CHY-292; Anlass: das GxP-QM-Handbuch beschreibt Kunden die Prüfungen jeder Änderung und den
+Stand jedes Verfahrens; die Bestandsaufnahme vom 10.11. fand die Praxis belegbar, aber nur
+verstreut, intern oder auf Deutsch beschrieben).
+
+**17.11.2026** — §4 *Ein Modellaufruf trägt nur den Aufruf* (CHY-300; Anlass: die
+Zweckbestimmung sagt Kunden, dass das Produkt kein Modell trainiert und einem Modell keine
+Werkzeuge anbietet — eine Aussage, die nur so lange stimmt, wie ein Test sie hält).
+
+**17.11.2026** — §4 *Eine neue Verbindung nach außen steht in der Systembeschreibung*
+(CHY-297; Anlass: die GxP-Systembeschreibung nennt jede Netzverbindung, damit Kunden
+Firewallregeln eng setzen können; die Liste von Hand in DEPENDENCIES.md „Topology“ nannte
+weder Ports noch die Aufrufe der Piloten).
+
+**17.11.2026** — §6 *Ein Audit-Eintrag steht im Ereigniskatalog* (CHY-298; Anlass: die
+GxP-Lieferantendokumentation beschreibt den Audit-Trail je Ereignis mit Feldern, und eine
+Beschreibung von Hand veraltet wie arc42 §5.6).
+
+**16.11.2026** — §9 *Anforderungen mit Rückverfolgung* (CHY-294; Anlass: für das
+GxP-Lieferantenpaket gab es keine Anforderungsspezifikation mit IDs und keine Rückverfolgung
+Anforderung → Design → Test; DATA-PROTECTION.md §4 hatte das Muster nur für den Datenschutz,
+mit Testnamen in einer Unterlage, die bei jeder Umbenennung brechen).
 
 **09.11.2026** — §5 *Fremder Fehlertext bleibt drinnen* und *Eine Logzeile zitiert nicht*,
 dazu `suppress` als Form von `pass` (CHY-97; Anlass: der 502 vom 14.08. mit interner Adresse,

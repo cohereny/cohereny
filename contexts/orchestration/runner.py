@@ -8,7 +8,14 @@ far as it can go, then stop" — because it finished, because it failed, or
 because it reached a human review gate. That shape is not a style choice: it is
 what makes ADR-028 point 2 true. A gate is a row in the database, so resuming
 after a decision is *the same operation* as starting, and nothing about a run
-lives in a thread that a restart can lose.
+*waiting at a gate* lives in a thread that a restart can lose.
+
+A node that is running does: its call lives in the process that claimed it.
+If that process dies — a deploy during a model call — nothing advances the
+run again, because only a change of state calls `advance_run`. Such a run is
+not resumed but ended: `cc runs reap` fails it once it has shown no sign of
+life for longer than the limit (service.reap_runs, CHY-326). Resuming would
+mean calling the model a second time for a step that may have had effects.
 
 Nothing here opens a connection, evaluates an expression, or calls a model. It
 answers one question — given this graph and what has happened so far, what
@@ -44,17 +51,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from uuid import UUID
 
-from contexts.orchestration.graph import Edge, Graph
+from contexts.orchestration.graph import DEFAULT_LABEL, Edge, Graph
 
 #: What a join gateway waits for. Mirrors workflow_nodes.join_policy.
 WAIT_ALL = "wait_all"
 WAIT_ANY = "wait_any"
 FIRST_WINS = "first_wins"
 
-#: The label that marks the fall-through of an XOR branch. A conditional
-#: branch where nothing matches and no default exists fails the run — arc42
-#: §5.6 is explicit that quietly going nowhere is not an option.
-DEFAULT_LABEL = "default"
+# DEFAULT_LABEL, the fall-through of an XOR branch, lives in graph.py since
+# CHY-325 — the join warning reads it too — and is imported above, so
+# `runner.DEFAULT_LABEL` stays where its callers find it.
 
 
 class Outcome(enum.Enum):
@@ -70,11 +76,21 @@ class Outcome(enum.Enum):
     COMPLETE = "complete"
     """No tokens left and nothing ready. The run is over.
 
-    There is no FAILED here. A run fails from `fire`, at the node where the
-    rule broke — an XOR branch with nothing to take, a loop that used up its
-    limit with nothing else under way — because that is where the reason is
-    known. Until CHY-150 a FAILED member stood here, promised exactly the
-    second case, and nothing ever returned it: the run ended as COMPLETE."""
+    A run mostly fails from `fire`, at the node where the rule broke — an XOR
+    branch with nothing to take, a loop that used up its limit with nothing
+    else under way — because that is where the reason is known."""
+
+    FAILED = "failed"
+    """Nothing ready, nothing in flight, but tokens left (CHY-325).
+
+    The one failure only the plan can see: tokens waiting at a node that
+    cannot fire, which can only be a `wait_all` join some of whose branches
+    will never arrive. No single firing broke a rule — each branch went where
+    its guards sent it — and so no `fire` can name it. Until CHY-325 this
+    state read as COMPLETE, and whatever stood after the join, a gate among
+    it, was skipped by a run recorded as finished (R2-01). Until CHY-150 a
+    FAILED member stood here that nothing returned; this one `plan` returns,
+    with the joins in `Plan.stranded` and the edges in `Plan.reason`."""
 
 
 @dataclass(frozen=True)
@@ -97,6 +113,8 @@ class Plan:
     outcome: Outcome
     steps: tuple[Step, ...] = ()
     reason: str | None = None
+    #: FAILED only: the nodes holding tokens they can never fire on (CHY-325)
+    stranded: tuple[UUID, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -336,11 +354,23 @@ def plan(graph: Graph, state: RunState) -> Plan:
     Nothing ready and nothing in flight means the run is over. That is the only
     definition of "over" available — there is no end node in this model, and
     inventing one would be a second way to finish.
+
+    Over, but not necessarily finished: a token still waiting means a node
+    the run should have reached was not (CHY-325). Only `wait_all` can hold a
+    token without being ready — any other node with a token is ready — so the
+    tokens left are a join waiting for a branch that will not come, and the
+    run fails, naming it. COMPLETE with tokens left would let a graph whose
+    branches were not all taken skip everything after the join, the gate
+    included, and still read as done.
     """
     steps = ready(graph, state)
     if not steps:
         if state.in_flight:
             return Plan(Outcome.RUN)
+        stranded = _stranded(graph, state)
+        if stranded:
+            return Plan(Outcome.FAILED, reason=_never_ready(graph, state, stranded),
+                        stranded=stranded)
         return Plan(Outcome.COMPLETE)
 
     gates = [s for s in steps if graph.node(s.node_id).node_type == "human_review"]
@@ -353,6 +383,58 @@ def plan(graph: Graph, state: RunState) -> Plan:
         )
 
     return Plan(Outcome.RUN, steps=steps)
+
+
+def _stranded(graph: Graph, state: RunState) -> tuple[UUID, ...]:
+    """The nodes that hold a token, in the order of the graph.
+
+    Called only when nothing is ready and nothing is in flight, where every
+    such node is one that waits for more than it will get.
+    """
+    holding = {e.target for e in graph.edges if state.armed(e)}
+    return tuple(n.id for n in graph.nodes if n.id in holding)
+
+
+def _never_ready(graph: Graph, state: RunState, stranded: tuple[UUID, ...]) -> str:
+    """The reason a run ends with tokens left: per node, what arrived and what
+    did not — the edges, as `_ran_out` names them."""
+    def edges(node_id: UUID, *, arrived: bool) -> str:
+        return ", ".join(f"{graph.ref(e.source)} → {graph.ref(e.target)}"
+                         for e in graph.predecessors(node_id)
+                         if state.armed(e) is arrived) or "none"
+    waits = "; ".join(f"{graph.ref(n)} has {edges(n, arrived=True)} and waits for "
+                      f"{edges(n, arrived=False)}" for n in stranded)
+    return (f"Nothing can run and nothing is running, but tokens are left: {waits}. "
+            f"A join that waits for every branch cannot fire when a branch was not "
+            f"taken; the run ends as failed rather than skipping what follows the "
+            f"join and looking finished.")
+
+
+def round_limit(graph: Graph) -> int:
+    """The most rounds of work one advance of a correct run of this graph can take.
+
+    ADR-026: `loop_limit` is the only bound of a loop, and the cost of a run
+    can be read off its definition. Until CHY-327 a fixed 200 stood here — a
+    second bound nobody had written down, which a loop of three nodes with
+    `loop_limit: 70` crossed (R2-05). Derived instead:
+
+    - A round of work fires a node because a token arrived in the round before.
+      So the rounds of one advance follow the longest chain of firings.
+    - Every cycle carries a limited edge (the validator's rule for back edges),
+      so between two traversals of limited edges a chain visits each node at
+      most once. The counters are per edge **and run**, not per lap of an outer
+      loop, so a run traverses limited edges at most Σ loop_limit times in all.
+      The chain is therefore at most `len(nodes) · (1 + Σ loop_limit)` long.
+    - Doubled, because two things delay a node by a round without lengthening
+      the chain: a round that passes a `sample` gate holds the other ready
+      nodes back (`plan` claims one gate alone), and a node without a join
+      policy fires again for a late arrival. Generous on purpose — reaching
+      this limit fails the run, and a limit too tight fails correct ones.
+
+    Reaching it means the state machine went wrong, not the workflow.
+    """
+    budget = 1 + sum(edge.loop_limit or 0 for edge in graph.edges)
+    return 2 * len(graph.nodes) * budget
 
 
 # ── rebuilding the state ──────────────────────────────────────────────────────

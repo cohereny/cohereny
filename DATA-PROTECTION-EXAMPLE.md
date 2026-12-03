@@ -140,7 +140,7 @@ carry most of the weight:
 | Scope "internal medicine" with data class `critical`; only the model on the hospital's servers, ceiling `critical` | R1 |
 | The HIS names every name it knows about the case under `identifiers_to_redact`; a `redaction_rule` block names the staff and the format of case numbers | R1, R6 |
 | The scope's members are the department's physicians; approving from role `reviewer`; the HIS account in `chy-service-accounts` | R2, R7 |
-| Content period seven days, trace 183 days; `cc oversight expire` and `cc retention purge` nightly, an alert when the last purge is older than 36 hours | R6, R9 |
+| Content period seven days, trace 183 days; `cc oversight expire`, `cc runs reap` and `cc retention purge` nightly, an alert when the last purge is older than 36 hours | R6, R9 |
 | The key for the mappings in the secret store, an offline copy with the data protection office; never in the database backup | R3, R8 |
 | A monthly review of the audit entries `workflow.run_content_resolved` by the data protection officer | R7 |
 | Training: a draft is not a finding; whoever approves checks diagnoses and doses against the letter | R4 |

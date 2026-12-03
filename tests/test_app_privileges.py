@@ -30,11 +30,16 @@ from migrations import roles
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS = ROOT / "migrations"
 
-#: The three statements the migrations use on the application's grants, in the
-#: order they appear. Anything else that names cohereny_app fails the parser test.
+#: The statements the migrations use on the application's grants, in the order
+#: they appear: the reset, a table privilege, and a column privilege,
+#: `GRANT UPDATE (a, b) ON t` — the reason of a vote (053, CHY-282) and the
+#: columns of an account (056, CHY-288); a column privilege is a grant on those
+#: columns, not on the row. Anything else that names cohereny_app fails the
+#: parser test.
 _STATEMENT = re.compile(
     r"^(?P<reset>REVOKE ALL ON ALL TABLES IN SCHEMA public FROM cohereny_app;)"
-    r"|^(?P<verb>GRANT|REVOKE)\s+(?P<privileges>[A-Z, ]+?)\s+ON\s+(?P<table>\w+)\s+"
+    r"|^(?P<verb>GRANT|REVOKE)\s+(?P<privileges>[A-Z, ]+?)"
+    r"(?:\s*\((?P<columns>[a-z_, ]+)\))?\s+ON\s+(?P<table>\w+)\s+"
     r"(?:TO|FROM)\s+cohereny_app;",
     re.M,
 )
@@ -49,21 +54,52 @@ def _migrations() -> list[Path]:
     return sorted(MIGRATIONS.glob("[0-9]*.sql"), key=lambda p: int(p.name.split("_")[0]))
 
 
-def _granted() -> dict[str, set[str]]:
-    """The grants the migrations leave behind, replayed in order."""
+def _replayed() -> tuple[dict[str, set[str]], dict[tuple[str, str], set[str]]]:
+    """The grants the migrations leave behind, replayed in order: on tables, and
+    on columns as (table, privilege) -> columns.
+
+    As PostgreSQL does it: revoking a privilege on a table revokes it on each of
+    its columns too, and so does the reset. A column REVOKE is not used and not
+    modelled — the parser test would name it. Only UPDATE is ever granted by
+    column (053, 056): a column SELECT or INSERT would be a second, finer access
+    model nobody decided on, and fails here.
+    """
     grants: dict[str, set[str]] = {}
+    columns: dict[tuple[str, str], set[str]] = {}
     for path in _migrations():
         for m in _STATEMENT.finditer(path.read_text(encoding="utf-8")):
             if m["reset"]:
                 grants.clear()
+                columns.clear()
                 continue
             privileges = {p.strip() for p in m["privileges"].split(",")}
+            if m["columns"] is not None:
+                assert m["verb"] == "GRANT", f"{path.name}: a column REVOKE is not modelled"
+                assert privileges == {"UPDATE"}, f"{path.name}: {m.group(0)}"
+                named = {c.strip() for c in m["columns"].split(",")}
+                for privilege in privileges:
+                    columns.setdefault((m["table"], privilege), set()).update(named)
+                continue
             held = grants.setdefault(m["table"], set())
             if m["verb"] == "GRANT":
                 held |= privileges
             else:
                 held -= privileges
-    return {t: p for t, p in grants.items() if p}
+                for privilege in privileges:
+                    columns.pop((m["table"], privilege), None)
+    return ({t: p for t, p in grants.items() if p},
+            {key: cols for key, cols in columns.items() if cols})
+
+
+def _granted() -> dict[str, set[str]]:
+    """The table privileges the migrations leave behind."""
+    return _replayed()[0]
+
+
+def _column_updates() -> dict[str, set[str]]:
+    """The columns the migrations leave the application UPDATE on, by table."""
+    return {table: cols for (table, privilege), cols in _replayed()[1].items()
+            if privilege == "UPDATE"}
 
 
 class TestTheMigrationsAreTheInventory:
@@ -92,8 +128,45 @@ class TestTheMigrationsAreTheInventory:
         expected = set(INVENTORY[table].access)
         assert _granted().get(table, set()) == expected
 
+    def test_the_parser_finds_the_column_grant_of_the_votes(self):
+        """Counter-probe: the comparison of columns below would pass on two
+        empty sets (CHY-282: a vote may lose its reason to the purge and
+        nothing else)."""
+        assert _column_updates()["review_votes"] == {"reason"}
+        assert "UPDATE" not in _granted()["review_votes"]
+
     def test_nothing_is_granted_that_the_inventory_does_not_know(self):
         assert set(_granted()) <= set(INVENTORY)
+
+    @pytest.mark.req("REQ-ACCOUNT-001")
+    @pytest.mark.parametrize("table", sorted(INVENTORY))
+    def test_each_table_is_granted_the_columns_the_inventory_says(self, table):
+        """The votes may lose their reason to the purge and nothing else
+        (CHY-282); the accounts are updated column by column, so the
+        application can note last_seen_at and cannot rewrite created_at
+        (CHY-288)."""
+        assert _column_updates().get(table, set()) == set(INVENTORY[table].update_columns)
+
+    def test_a_column_grant_is_only_privilege_without_a_table_grant(self):
+        """A table privilege covers every column, those added later too; a
+        column grant next to it would read as a limit and hold none."""
+        for table, entry in INVENTORY.items():
+            if entry.update_columns:
+                assert "UPDATE" not in entry.access, table
+
+    def test_the_actors_may_be_noted_but_not_redated(self):
+        """The two columns the account review leans on (CHY-288)."""
+        assert "last_seen_at" in _column_updates()["actors"]
+        assert not {"id", "created_at"} & _column_updates()["actors"]
+
+    def test_the_parser_follows_postgresql_on_a_table_revoke(self):
+        """Counter-probe for the replay: without the pop on a table REVOKE, a
+        column grant made before it would survive here and not in the database."""
+        text = ("GRANT UPDATE (a) ON t TO cohereny_app;\n"
+                "REVOKE UPDATE ON t FROM cohereny_app;\n")
+        with patch.object(Path, "read_text", return_value=text), \
+             patch(f"{__name__}._migrations", return_value=[Path("900_x.sql")]):
+            assert _replayed() == ({}, {})
 
     def test_only_the_four_row_privileges_exist(self):
         """No TRUNCATE, REFERENCES or TRIGGER: TRUNCATE skips row triggers, and

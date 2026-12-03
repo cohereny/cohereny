@@ -26,7 +26,7 @@ Cohereny uses two roles per database and never connects as a superuser (CHY-85):
 | Role | Does | Used by |
 |---|---|---|
 | `<database>_migrator` | Owns the database and every table; runs the migrations | `python -m migrations.runner`, nothing else |
-| `<database>_runtime` | What the application may do, table by table — no ownership, no DDL, no `BYPASSRLS` | The API, `cc retention purge`, `cc oversight expire`, `cc actor` |
+| `<database>_runtime` | What the application may do, table by table — no ownership, no DDL, no `BYPASSRLS` | The API, `cc retention purge`, `cc oversight expire`, `cc runs reap`, `cc actor` |
 
 `python -m migrations.roles` creates both, once, with a superuser connection, and hands
 an existing database over to the migration role. The database itself must exist: create
@@ -94,6 +94,22 @@ OIDC_BASE_URL=https://auth.example.com/application/o
 
 Roles come from group membership: `chy-consumers`, `chy-contributors`, `chy-reviewers`,
 `chy-architects`, `chy-admins` (`kernel/roles.py`).
+
+In a scope in GxP mode a decision at a gate is an electronic signature with a sign-in of
+its own, and the provider has to do three things more. Authentik does all three (measured
+17.11.2026); another provider may need a claim mapping.
+
+- **`name` in the access token** — the signer's full name. Without it the decision is
+  refused with 403, never signed with the username instead
+- **`auth_time` in the access token** — the time of the last sign-in. The API compares it
+  with the time of the signing request; without it every signature is refused with 401
+  `insufficient_user_authentication`. Its clock has to agree with the database's
+- **A new sign-in on `prompt=login`** — renewing a token keeps the old `auth_time`, so only
+  a sign-in asked for with `prompt=login` can sign. Authentik ignores `max_age=0`; a client
+  sends it anyway for providers that honour it
+
+How a client goes through the three steps: [the guide](deploy/quickstart/guides/workflows.md#a-sign-in-of-its-own-for-every-signature);
+what is kept and its limits: [SECURITY.md](SECURITY.md).
 
 The provider is required on every stage; there is no setting that runs the API without
 authentication. For local development and CI, `scripts/dev_issuer.py` stands in for it:
@@ -170,7 +186,9 @@ cohereny-api
 ```
 
 The complete list of settings, with defaults and the reasoning behind each, is in
-`api/config.py`; `.env.example` is the template.
+`api/config.py`; `.env.example` is the template. Direction, protocol and port of every
+connection, held to the code by a test, are in the system description,
+[gxp/system-description.md](gxp/system-description.md) §5.
 
 ---
 

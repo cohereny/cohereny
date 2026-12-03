@@ -233,3 +233,30 @@ async def revoke_member(pool, caller: Caller, scope_id: UUID, name: str,
             payload={"area": name, "member_id": str(actor_id)},
         )
     return ReviewAreaMember(**dict(row))
+
+
+async def every_membership(conn) -> list:
+    """Every review-area membership, revoked ones included (CHY-288).
+
+    For the account review, with the area's name and scope. One row per person
+    and area: granted again, the row is current again with the new date and
+    granter (`add_member`), and the earlier period is in the audit log only —
+    which is why the account report carries the changes beside the rows.
+    """
+    return await conn.fetch(
+        "SELECT m.actor_id, a.id AS area_id, a.name AS area_name, a.scope_id, "
+        "       m.granted_at, m.granted_by, m.revoked_at, m.revoked_by "
+        "FROM review_area_members m JOIN review_areas a ON a.id = m.area_id "
+        "ORDER BY m.granted_at, a.name"
+    )
+
+
+async def names_of(conn_or_pool, area_ids) -> dict[UUID, str]:
+    """The name of each review area, by id (CHY-286): an audit entry about an
+    area shows which one. One query for a page; unknown ids are absent."""
+    wanted = sorted(set(area_ids), key=str)
+    if not wanted:
+        return {}
+    rows = await conn_or_pool.fetch(
+        "SELECT id, name FROM review_areas WHERE id = ANY($1::uuid[])", wanted)
+    return {row["id"]: row["name"] for row in rows}

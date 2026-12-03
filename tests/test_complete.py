@@ -13,6 +13,7 @@ endpoint promises.
 DB pool is mocked via dependency override — no real PostgreSQL needed.
 Tests cover: routing, block injection, auth, error handling.
 """
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 from datetime import datetime, UTC
 from decimal import Decimal
@@ -550,8 +551,9 @@ def test_a_fallback_is_written_to_the_audit_log():
         client.post("/v1/complete", json={"scope_id": str(_SCOPE_ID), "prompt": "p", "task_type": "summarize"})
     _cleanup()
 
-    assert audit.await_count == 1, "the fallback left no trace"
-    payload = audit.await_args.kwargs["payload"]
+    entries = _entries_by_action(audit)
+    assert "routing.fell_back" in entries, "the fallback left no trace"
+    payload = entries["routing.fell_back"]
     assert payload["chosen"] == "gemma3-4b"
     assert payload["answered"] == "phi3-mini"
     assert [a["outcome"] for a in payload["attempts"]] == ["refused", "answered"]
@@ -559,11 +561,21 @@ def test_a_fallback_is_written_to_the_audit_log():
     # The audit log is kept for good; the gateway's words stay in the
     # application log, which is not (CHY-97).
     assert "backend unavailable" not in payload["attempts"][0]["detail"]
+    # And the entry every call writes says so too (CHY-285).
+    assert entries["direct_call.answered"]["fell_back"] is True
+    assert entries["direct_call.answered"]["answered"] == "phi3-mini"
 
 
-def test_no_audit_entry_when_the_first_candidate_answers():
-    """Counter-probe: an entry per completion would drown the log and hide the
-    exception it exists to show."""
+def _entries_by_action(audit: AsyncMock) -> dict[str, dict]:
+    """The payload of each audited action, one entry per action expected."""
+    actions = [c.kwargs["action"] for c in audit.await_args_list]
+    assert len(actions) == len(set(actions)), actions
+    return {c.kwargs["action"]: c.kwargs["payload"] for c in audit.await_args_list}
+
+
+def test_no_fallback_entry_when_the_first_candidate_answers():
+    """Counter-probe: a fallback entry per completion would hide the exception
+    it exists to show. The one entry left is the call itself (CHY-285)."""
     client = _make_client()
     audit = AsyncMock()
     with (
@@ -574,7 +586,38 @@ def test_no_audit_entry_when_the_first_candidate_answers():
         client.post("/v1/complete", json={"scope_id": str(_SCOPE_ID), "prompt": "p", "task_type": "summarize"})
     _cleanup()
 
-    assert audit.await_count == 0
+    assert list(_entries_by_action(audit)) == ["direct_call.answered"]
+
+
+def test_every_answered_call_is_audited_with_model_and_context_but_without_content():
+    """CHY-285 (CHY-201 folded in): per answer, which model answered with which
+    block versions as context, for whom, in which scope -- and neither the
+    prompt nor the answer, which the log would keep for good."""
+    client = _make_client()
+    audit = AsyncMock()
+    with (
+        patch("core.completion.httpx.AsyncClient") as mock_cls,
+        patch("api.v1.complete.write_audit", new=audit),
+    ):
+        mock_cls.return_value = _mock_http()
+        resp = client.post("/v1/complete", json={
+            "scope_id": str(_SCOPE_ID), "prompt": "Bitte Erika Mustermann antworten",
+            "task_type": "summarize"})
+    _cleanup()
+    assert resp.status_code == 200, resp.text
+
+    [call] = audit.await_args_list
+    assert call.kwargs["action"] == "direct_call.answered"
+    assert call.kwargs["target"] == f"scope:{_SCOPE_ID}"
+    assert call.kwargs["actor_id"] is not None
+    payload = call.kwargs["payload"]
+    assert payload["task_type"] == "summarize"
+    assert payload["chosen"] == payload["answered"] == resp.json()["model_used"]
+    assert payload["fell_back"] is False
+    assert isinstance(payload["block_versions"], dict)
+    assert "sample_id" in payload and "redactions" in payload
+    flat = json.dumps(payload)
+    assert "Mustermann" not in flat and resp.json()["content"] not in flat
 
 
 # --- The answer length (CHY-166) ---

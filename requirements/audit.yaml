@@ -1,0 +1,246 @@
+# Requirements of the audit trail (CHY-286, CHY-290, CHY-298 and following). See
+# gate.yaml for the rules of this file format; scripts/requirements.py reads it.
+# REQ-AUDIT-011 and -012 (CHY-298) were 001 and 002 on their own branch; they were
+# renumbered when the chains came together on 01.12.2026, before any release.
+function:
+  en: Audit trail
+  de: Audit-Trail
+requirements:
+  - id: REQ-AUDIT-001
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        The audit trail can be searched by object, kind of object, person, action,
+        period and a word in the reason given, in any combination, sorted newest or
+        oldest first, and paged after an entry so that entries sharing a timestamp
+        are neither skipped nor repeated.
+      de: >-
+        Der Audit-Trail lässt sich nach Objekt, Objektart, Person, Aktion, Zeitraum
+        und einem Wort in der Begründung durchsuchen, in jeder Kombination, nach
+        neuesten oder ältesten zuerst sortiert und in Seiten nach einem Eintrag, so
+        dass Einträge mit gleichem Zeitstempel weder fehlen noch doppelt kommen.
+    regulation: "EU GMP Annex 11 draft (2025) §12.4, §12.5; PIC/S PI 041-1 §9.6 item 2"
+    catalog: [EU-109, US-021]
+    design: [module kernel/audit_search.py, module api/v1/audit.py]
+    tickets: [CHY-286]
+
+  - id: REQ-AUDIT-002
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        The history of one object goes to `reviewer` and above, and only if the
+        reader may see the object; a search that names a person or reaches across
+        objects needs `admin`, for a page as for an export.
+      de: >-
+        Die Historie eines Objekts erhalten `reviewer` und höher, und nur, wenn sie
+        das Objekt sehen dürfen; eine Suche, die eine Person nennt oder über
+        Objekte hinweg reicht, braucht `admin`, für eine Seite wie für einen Export.
+    regulation: "EU GMP Annex 11 (2011) §12.1; GDPR Art. 25(2)"
+    design: [ADR-047, migration 035, module api/v1/audit.py, module kernel/audit_search.py]
+    tickets: [CHY-31, CHY-286, CHY-303]
+
+  - id: REQ-AUDIT-003
+    status: active
+    criticality: supporting
+    verification: test
+    text:
+      en: >-
+        An entry is shown with the name of the person who acted and of the object
+        it names, next to their ids; an account erased under GDPR Art. 17 shows
+        only the placeholder.
+      de: >-
+        Ein Eintrag wird mit dem Namen der handelnden Person und des genannten
+        Objekts neben deren Kennungen gezeigt; ein nach Art. 17 DSGVO gelöschtes
+        Konto zeigt nur den Platzhalter.
+    regulation: "PIC/S PI 041-1 §9.6 item 2; EU GMP Annex 11 (2011) §9"
+    catalog: [EU-110]
+    design: [module kernel/audit_search.py, module kernel/identity.py]
+    tickets: [CHY-286]
+
+  - id: REQ-AUDIT-004
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        Whatever a search matches can be exported whole as CSV or JSON lines; a CSV
+        cell a spreadsheet would run as a formula is made inert; every export is
+        audited with who, the filters and the format before the first line leaves.
+      de: >-
+        Was eine Suche findet, lässt sich vollständig als CSV oder JSON-Zeilen
+        exportieren; eine CSV-Zelle, die eine Tabellenkalkulation als Formel
+        ausführen würde, wird entschärft; jeder Export wird mit Person, Filtern und
+        Format auditiert, bevor die erste Zeile hinausgeht.
+    regulation: "EU GMP Annex 11 draft (2025) §12.5; PIC/S PI 041-1 §9.6 item 2"
+    catalog: [EU-109, EU-110]
+    design: [module kernel/audit_search.py, module api/v1/audit.py, module kernel/audit.py]
+    tickets: [CHY-286]
+
+  - id: REQ-AUDIT-005
+    status: active
+    criticality: supporting
+    verification: test
+    text:
+      en: >-
+        Workflow runs can be listed without their content and narrowed by status,
+        workflow, period and starter; the list shows only runs the reader may open,
+        and narrowing to another person's runs needs `admin`.
+      de: >-
+        Workflow-Läufe lassen sich ohne ihren Inhalt auflisten und nach Status,
+        Workflow, Zeitraum und Starter eingrenzen; die Liste zeigt nur Läufe, die
+        die lesende Person öffnen darf, und die Eingrenzung auf die Läufe einer
+        anderen Person braucht `admin`.
+    regulation: "21 CFR 11.10(c)"
+    catalog: [US-008, US-054]
+    design: [ADR-047, migration 035, module contexts/orchestration/service.py, module contexts/orchestration/store.py]
+    tickets: [CHY-286]
+
+  # ── CHY-290: integrity of the log and of finished runs ──────────────────────
+  - id: REQ-AUDIT-006
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        Every audit entry gets a link in a hash chain when its transaction commits: the
+        SHA-256 over the link before and every column of the entry, in one order that
+        cannot fork; the links refuse change and removal, and the application cannot
+        write one itself.
+      de: >-
+        Jeder Audit-Eintrag bekommt beim Commit seiner Transaktion ein Glied einer
+        Hash-Kette: die SHA-256 über das Glied davor und jede Spalte des Eintrags, in
+        einer Reihenfolge, die sich nicht gabeln kann; die Glieder verweigern Änderung
+        und Entfernung, und die Anwendung kann keines selbst schreiben.
+    regulation: "21 CFR 11.10(a), 11.10(e); EU GMP Annex 11 (2011) §7.1"
+    catalog: [US-003, US-014, EU-095, EU-097]
+    design: [ADR-009, migration 055, module kernel/audit_chain.py]
+    tickets: [CHY-290]
+
+  - id: REQ-AUDIT-007
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        `cc verify` recomputes every link from the rows, outside the database, and
+        reports each changed, removed or slipped-in entry, each gap and each switched-off
+        trigger of the log and the chain with its place; it ends with a non-zero code
+        when it finds one, and every check it makes is itself an audit entry.
+      de: >-
+        `cc verify` rechnet jedes Glied aus den Zeilen nach, außerhalb der Datenbank, und
+        meldet jeden geänderten, entfernten oder eingeschobenen Eintrag, jede Lücke und
+        jeden abgeschalteten Trigger von Log und Kette mit seiner Stelle; es endet mit
+        einem Code ungleich null, wenn es etwas findet, und jede Prüfung ist selbst ein
+        Audit-Eintrag.
+    regulation: "21 CFR 11.10(a); EU GMP Annex 11 (2011) §7.1"
+    catalog: [US-003, EU-095, EU-097, EU-108]
+    design: [module cli/verify.py, module kernel/audit_chain.py]
+    tickets: [CHY-290]
+
+  - id: REQ-AUDIT-008
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        `cc verify` reports the head of the chain as `seq:hash` and can send it to an
+        ntfy topic over https; checked against a head taken earlier, it fails when
+        anything up to that link changed — also when the chain was recomputed after
+        the change — and when the chain is shorter than that head.
+      de: >-
+        `cc verify` gibt den Kopf der Kette als `seq:hash` aus und kann ihn über https
+        an ein ntfy-Thema senden; gegen einen früher entnommenen Kopf geprüft, schlägt
+        es fehl, wenn sich bis zu diesem Glied etwas geändert hat — auch wenn die Kette
+        nach der Änderung neu berechnet wurde — und wenn die Kette kürzer ist als
+        dieser Kopf.
+    regulation: "21 CFR 11.10(a)"
+    catalog: [US-003, EU-097]
+    design: [module cli/verify.py, module kernel/audit_chain.py]
+    tickets: [CHY-290]
+
+  - id: REQ-AUDIT-009
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        When a workflow run ends — complete, failed, rejected, cancelled or expired —
+        the audit log receives the SHA-256 of its trace and of its content; `cc verify`
+        reports a run whose trace or content no longer gives them, and a run whose
+        content was cleared or whose trace was deleted without a purge or an expiry
+        that names it.
+      de: >-
+        Endet ein Workflow-Lauf — abgeschlossen, fehlgeschlagen, abgelehnt, abgebrochen
+        oder abgelaufen —, erhält das Audit-Log die SHA-256 seiner Spur und seines
+        Inhalts; `cc verify` meldet einen Lauf, dessen Spur oder Inhalt sie nicht mehr
+        ergibt, und einen Lauf, dessen Inhalt geleert oder dessen Spur gelöscht wurde,
+        ohne dass ein Löschlauf oder ein Ablauf ihn nennt.
+    regulation: "21 CFR 11.10(a); EU GMP Annex 11 (2011) §7.1"
+    catalog: [US-003, EU-095, EU-097]
+    design: [module contexts/orchestration/seal.py, module contexts/orchestration/service.py]
+    tickets: [CHY-290]
+
+  - id: REQ-AUDIT-010
+    status: active
+    criticality: critical
+    verification: operator
+    text:
+      en: >-
+        The operator runs `cc verify` on a schedule, alarms on its exit code and keeps
+        every head it reports where neither the owner of the database nor the superuser
+        can change it; keeps those two credentials away from the API and its hosts; and
+        keeps the clock of the database host synchronised.
+      de: >-
+        Der Betreiber führt `cc verify` regelmäßig aus, alarmiert auf den Exit-Code und
+        bewahrt jeden gemeldeten Kopf dort auf, wo weder die Eigentümerin der Datenbank
+        noch der Superuser ihn ändern kann; hält diese beiden Zugangsdaten von der API
+        und ihren Hosts fern; und hält die Uhr des Datenbank-Hosts synchron.
+    regulation: "EU GMP Annex 11 (2011) §7.1"
+    catalog: [US-003, EU-095, EU-108]
+    design: [module cli/verify.py]
+    tickets: [CHY-290]
+
+  # ── CHY-298: the event catalog and the supplier documentation ────────────────
+  - id: REQ-AUDIT-011
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        Every audit entry is an event of the event catalog, with the fields, the kind
+        of actor and the kind of target the catalog names for it; an entry that does
+        not match is refused when it is written, and the change it records is rolled
+        back with it.
+      de: >-
+        Jeder Audit-Eintrag ist ein Ereignis des Ereigniskatalogs, mit den Feldern, der
+        Art des Akteurs und der Art des Ziels, die der Katalog dafür nennt; ein Eintrag,
+        der nicht passt, wird beim Schreiben abgewiesen, und die Änderung, die er
+        aufzeichnet, wird mit ihm zurückgerollt.
+    regulation: "PIC/S PI 041-1 (2021) §9.6 item 1"
+    catalog: [EU-111]
+    design: [ADR-009, module kernel/audit_events.py, module kernel/audit.py]
+    tickets: [CHY-298]
+
+  - id: REQ-AUDIT-012
+    status: active
+    criticality: supporting
+    verification: test
+    text:
+      en: >-
+        The supplier documentation lists every audit event with its fields and every
+        database table with a suggested kind of record, generated from the code; a
+        document that differs from what the code generates fails the test suite.
+      de: >-
+        Die Lieferantendokumentation nennt jedes Audit-Ereignis mit seinen Feldern und
+        jede Datenbanktabelle mit einer vorgeschlagenen Art der Aufzeichnung, aus dem
+        Code erzeugt; ein Dokument, das von dem abweicht, was der Code erzeugt, lässt
+        die Testsuite fallen.
+    regulation: "PIC/S PI 041-1 (2021) §9.1.5, §9.6 item 1"
+    catalog: [EU-011, EU-111, US-050]
+    design: [module scripts/gxp_docs.py, module kernel/audit_events.py, module kernel/retention.py,
+             module gxp/audit-events.yaml, module gxp/records.yaml]
+    tickets: [CHY-298]

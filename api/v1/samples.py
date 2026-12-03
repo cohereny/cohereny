@@ -18,12 +18,13 @@ Called by:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 
 from api.deps import CurrentUser, require_auth
-from api.v1._responses import FORBIDDEN, NOT_FOUND
+from api.v1._responses import NOT_FOUND, REVIEW_DECISION, SELF_APPROVAL_HEADER
 from api.v1.workflows import get_placeholders
 from contexts.orchestration import service
 from contexts.orchestration.schema import (
@@ -73,20 +74,54 @@ async def get_sample(
     return await service.sample_detail(pool, actor, sample_id)
 
 
+#: What the `Cohereny-Notice` header says when the originator confirmed their
+#: own sampled result (CHY-275, E4). ASCII: a header value.
+SAMPLE_SELF_APPROVAL_NOTICE = (
+    "self-approved sample: the person who started the run or made the call "
+    "confirmed their own result, nobody second reviewed it (see SECURITY.md)"
+)
+
+
+@dataclass(frozen=True)
+class VerdictAccess:
+    """What a verdict is given with: the caller's pool, in which the person is
+    checked in their own context (CHY-92), and what its reason is stored with
+    (CHY-234). One dependency: the two travel together into `judge_sample`,
+    and the route has the response to carry as well."""
+
+    caller_pool: object
+    placeholders: service.Placeholders
+
+
+def get_verdict_access(
+    pool=Depends(get_pool),
+    placeholders: service.Placeholders = Depends(get_placeholders),
+) -> VerdictAccess:
+    return VerdictAccess(caller_pool=pool, placeholders=placeholders)
+
+
 @router.post("/{sample_id}/verdict", response_model=ReviewSampleOut,
-             responses={**FORBIDDEN, **NOT_FOUND, **_JUDGED})
+             responses={**NOT_FOUND, **_JUDGED, **REVIEW_DECISION})
 async def judge_sample(
     sample_id: UUID,
     body: ReviewSampleVerdict,
+    response: Response,
     actor: CurrentUser = Depends(require_auth),
-    pool=Depends(get_pool),
-    placeholders: service.Placeholders = Depends(get_placeholders),
+    access: VerdictAccess = Depends(get_verdict_access),
 ) -> ReviewSampleOut:
     """Judge a sample: `confirmed` or `objected`, with a reason. Requires `reviewer`.
 
     Once per sample, audited as `workflow.sample_reviewed` or
     `direct_call.sample_reviewed`. An objection recalls nothing — the output
     went on — it is counted.
+
+    Whoever started the run or made the call is too close to its result
+    (CHY-275). Where the scope is in GxP mode they are refused, and so is an
+    `admin` (CHY-284); elsewhere a confirmation by them is accepted, audited as
+    `self_approved` and answered with the `Cohereny-Notice` header.
     """
-    return await service.judge_sample(pool, actor, sample_id, body,
-                                      placeholders=placeholders)
+    judged = await service.judge_sample(access.caller_pool, actor, sample_id, body,
+                                        placeholders=access.placeholders)
+    if judged.self_approved:
+        response.headers[SELF_APPROVAL_HEADER] = SAMPLE_SELF_APPROVAL_NOTICE
+    return judged.sample

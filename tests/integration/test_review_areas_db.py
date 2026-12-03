@@ -106,9 +106,11 @@ async def order(pool, scope) -> _Order:
 
 async def _workflow(pool, scope: UUID, *, status: str = "active") -> UUID:
     """votum (markt, marktfolge) — escalation → kommission (kreditkommission)."""
+    # Built as a draft and released afterwards: since 052 the database refuses
+    # a node on a released workflow, also from a fixture.
     workflow = await pool.fetchval(
-        "INSERT INTO workflow_definitions (scope_id, name, status) VALUES ($1, 'kredit', $2) "
-        "RETURNING id", scope, status)
+        "INSERT INTO workflow_definitions (scope_id, name) VALUES ($1, 'kredit') RETURNING id",
+        scope)
     ids = {}
     for ref, areas in (("votum", ["markt", "marktfolge"]), ("kommission", ["kreditkommission"])):
         ids[ref] = await pool.fetchval(
@@ -118,12 +120,14 @@ async def _workflow(pool, scope: UUID, *, status: str = "active") -> UUID:
         "INSERT INTO workflow_connections (workflow_id, source_node_id, target_node_id, "
         "condition) VALUES ($1, $2, $3, $4::text::jsonb)",
         workflow, ids["votum"], ids["kommission"], json.dumps(dict(conditions.ESCALATION)))
+    await pool.execute("UPDATE workflow_definitions SET status = $2 WHERE id = $1", workflow, status)
     return workflow
 
 
-async def _run(pool, system_pool, scope: UUID) -> UUID:
+async def _run(pool, system_pool, scope: UUID, *, workflow: UUID | None = None) -> UUID:
+    """A run of the credit workflow — a fresh one, or the released `workflow` given."""
     advance = await orchestration.start_workflow_run(
-        pool, caller("contributor"), await _workflow(pool, scope),
+        pool, caller("contributor"), workflow or await _workflow(pool, scope),
         WorkflowRunStart(input_data={"antrag": f"Kredit {uuid4().hex[:8]}"}),
         engine=_engine(pool, system_pool))
     assert advance.run.status == "awaiting_oversight", advance.run
@@ -177,6 +181,7 @@ async def test_both_areas_approve_and_the_gate_releases(pool, system_pool, order
     assert "kommission" not in await _gates(system_pool, run_id), "a release never escalates"
 
 
+@pytest.mark.req("REQ-GATE-009")
 async def test_both_areas_reject_and_the_run_is_rejected(pool, system_pool, order):
     run_id = await _run(pool, system_pool, order.scope)
 
@@ -184,6 +189,10 @@ async def test_both_areas_reject_and_the_run_is_rejected(pool, system_pool, orde
     out = await _vote(pool, system_pool, order.marktfolge, run_id, "rejected")
 
     assert out.run.status == "rejected"
+    # The gate as `GET …/nodes` shows it: decided, not failed (CHY-328, R3-03).
+    [gate] = (await orchestration.run_nodes(pool, order.markt.caller, run_id)).nodes
+    assert (gate.node_ref, gate.status, gate.error_message) == ("votum", "complete", None)
+    assert gate.output == {"decision": "rejected", "reason": None}
 
 
 async def test_a_rejection_alone_does_not_close_the_gate(pool, system_pool, order):

@@ -9,7 +9,10 @@ inspecting the tokens.
 """
 from __future__ import annotations
 
+import math
 import threading
+import time
+from datetime import UTC, datetime
 
 import httpx
 import jwt
@@ -21,6 +24,7 @@ from api.config import settings
 from api.main import app
 from core.db import get_pool
 from core.redis import get_redis
+from kernel import signatures
 from kernel.identity import role_from_groups
 from kernel.roles import GROUP_ROLE_MAP
 from kernel.surfaces import ALL_AUDIENCES
@@ -85,6 +89,37 @@ class TestItsTokensTakeTheRealPath:
         assert user.sub == "dev-issuer:reviewer"
         assert user.audience == "cohereny.observe"
         assert role_from_groups(user.groups) == "reviewer"
+        # The full name a signature in GxP mode needs (CHY-281).
+        assert user.full_name == "Dev Reviewer"
+        # The sign-in it needs as well (CHY-280), as Authentik's token carries it.
+        assert user.authenticated_at is not None and user.authenticated_at.tzinfo is not None
+        assert (user.authentication_methods, user.authentication_context) == (
+            ["pwd"], "dev-issuer")
+
+    @pytest.mark.asyncio
+    @pytest.mark.req("REQ-GATE-006")
+    async def test_every_token_is_a_sign_in_of_its_own(self, issuer):
+        """What prompt=login gives at Authentik: a token asked for after a
+        signing request carries an auth_time at or after it, and one from
+        before does not count for it (CHY-280)."""
+        async def signed_in_at():
+            token = _token(issuer, "cohereny.author", "reviewer").json()["access_token"]
+            user = await deps.require_auth(
+                deps.HTTPAuthorizationCredentials(scheme="Bearer", credentials=token))
+            return user.authenticated_at
+
+        session = await signed_in_at()
+        requested_at = datetime.now(UTC)
+        # auth_time is in whole seconds: the next sign-in a second later.
+        time.sleep(math.ceil(requested_at.timestamp()) - time.time() + 0.05)
+        fresh = await signed_in_at()
+        expires_at = requested_at + signatures.SIGNING_REQUEST_LIFETIME
+        now = datetime.now(UTC)
+        assert signatures.sign_in_shortfall(session, requested_at=requested_at,
+                                            expires_at=expires_at, now=now) == \
+            "signed_in_before_request"
+        assert signatures.sign_in_shortfall(fresh, requested_at=requested_at,
+                                            expires_at=expires_at, now=now) is None
 
     def test_a_key_from_another_start_is_refused(self, issuer):
         """A fresh key per start: no token outlives the process that signed it."""

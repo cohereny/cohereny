@@ -11,6 +11,9 @@ Subcommands:
   cc actor set-role <idp_sub> <role> → grant a role directly in the database
   cc retention purge [--dry-run]     → clear and delete run data past its period
   cc oversight expire [--dry-run]    → end or escalate gates nobody decided in time
+  cc verify [--expect SEQ:HASH]...   → recompute the audit chain and the seals of
+                                       finished runs; print the head to keep outside
+  cc runs reap [--dry-run]           → end runs whose process died, without a sign of life
 
 Environment:
   PILOT_DATA_DIR    holds examples/ (input PDFs) and outputs/ (results);
@@ -43,8 +46,9 @@ import asyncio
 import os
 import re
 import subprocess
+from datetime import timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 
 import typer
 
@@ -58,6 +62,8 @@ retention_app = typer.Typer(help="Retention: apply the configured periods", no_a
 app.add_typer(retention_app, name="retention")
 oversight_app = typer.Typer(help="Oversight: gates nobody decided", no_args_is_help=True)
 app.add_typer(oversight_app, name="oversight")
+runs_app = typer.Typer(help="Runs: workflow runs nothing continues", no_args_is_help=True)
+app.add_typer(runs_app, name="runs")
 
 # Both locations used to be hard-coded paths of one host. They are read per
 # call rather than at import, so a changed environment (or a test) takes effect
@@ -323,5 +329,77 @@ def oversight_expire(
                                           dry_run=dry_run))
     label = "would expire or escalate" if dry_run else "expired or escalated"
     typer.echo(f"oversight expire — {label}:")
+    for name, count in counts.items():
+        typer.echo(f"  {name:28} {count}")
+
+
+# ── Integrity (CHY-290) ───────────────────────────────────────────────────────
+
+@app.command("verify")
+def verify(
+    expect: Annotated[list[str] | None, typer.Option(
+        "--expect",
+        help="An anchor `seq:hash` from an earlier report; give it more than once for several",
+    )] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the report as JSON")] = False,
+    notify_url: Annotated[str | None, typer.Option(
+        "--notify", help="Post the head to this ntfy topic (https://…/topic)")] = None,
+    no_record: Annotated[bool, typer.Option(
+        "--no-record", help="Write no audit entry: for a copy of the database or a standby",
+    )] = False,
+    database_url: Annotated[str | None, typer.Option(
+        "--database-url", help="Overrides DATABASE_URL from the environment")] = None,
+) -> None:
+    """Recompute the audit chain and the seals of finished runs (CHY-290).
+
+    Prints the head of the chain as `seq:hash`. Keep it where the owner of the
+    database cannot reach it: a later `cc verify --expect seq:hash` fails if
+    anything up to that link changed, also when the chain was recomputed
+    afterwards. Without such an anchor the check shows damage and careless
+    changes, not a careful one. Exit 0: nothing wrong; 1: something is, the
+    report says what and where; 2: a wrong call; 3: the check passed, and the
+    head did not reach ntfy.
+    """
+    # Late, for the start-up reason above: cli/verify.py loads asyncpg, httpx
+    # and the kernel, and every other command would pay for them.
+    from cli import verify as check
+
+    raise typer.Exit(code=check.command(
+        expect=expect or [], as_json=as_json, notify_url=notify_url,
+        record=not no_record, database_url=database_url))
+
+
+@runs_app.command("reap")
+def runs_reap(
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Count what would end or be cleared, change nothing"
+    ),
+    older_than_hours: int = typer.Option(
+        6, "--older-than-hours", min=1,
+        help="Hours without a sign of life after which a run is given up for dead",
+    ),
+    database_url: str | None = typer.Option(
+        None, "--database-url", help="Overrides DATABASE_URL from the environment"
+    ),
+) -> None:
+    """End the workflow runs whose process died (CHY-326).
+
+    A run `running` with no node started or ended for longer than the limit
+    ends as `failed`, its steps in flight with it; past the content period of
+    its scope its content is cleared in the same step. Each end is audited,
+    without a person — none acted. Started by the operator's timer, with
+    `cc oversight expire` and before `cc retention purge`. The default limit is
+    orchestration.service.IN_FLIGHT_LIMIT; at least an hour, so a slow model
+    call is not taken for a dead one.
+    """
+    # Late, as for `oversight expire`; the DSN is resolved in cli/runs.py,
+    # which is loaded only here, so this command pays for one late import.
+    from cli import runs
+
+    counts = asyncio.run(runs.reap(database_url,
+                                   older_than=timedelta(hours=older_than_hours),
+                                   dry_run=dry_run))
+    label = "would end or clear" if dry_run else "ended or cleared"
+    typer.echo(f"runs reap — {label}:")
     for name, count in counts.items():
         typer.echo(f"  {name:28} {count}")

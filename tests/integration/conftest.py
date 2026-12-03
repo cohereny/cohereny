@@ -84,6 +84,16 @@ def _database_url() -> str:
     return settings.database_url
 
 
+@pytest.fixture(autouse=True)
+def scopes_outside_gxp_mode():
+    """Here the scope tree is real, so the question is asked of it.
+
+    Overrides the fixture of tests/conftest.py, which answers "not in GxP
+    mode" for the doubles of the unit suite: against PostgreSQL every test
+    reads the mode off the chain, as production does (CHY-283).
+    """
+
+
 @pytest.fixture
 async def pool():
     """A pool per test, built the way the application builds its own.
@@ -141,6 +151,21 @@ async def system_pool():
         yield p
     finally:
         await p.close()
+
+
+@pytest.fixture
+def it_probe_action(monkeypatch):
+    """`it.probe`: an action for tests of the audit table itself, not of an event.
+
+    write_audit refuses an action the event catalog does not describe (CHY-298).
+    The tests of the table's triggers (011, 050) need an entry and nothing about
+    its meaning, so they declare one here, for the length of the test, rather
+    than borrow a real event whose fields they would have to fake.
+    """
+    from kernel.audit_events import EVENTS, Actor, Event
+    # `k`: a payload for the test that a payload lands as a JSON object.
+    monkeypatch.setitem(EVENTS, "it.probe",
+                        Event(Actor.EITHER, ("it",), optional=("k",)))
 
 
 @pytest.fixture

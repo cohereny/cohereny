@@ -1,0 +1,113 @@
+# The words of the system description (CHY-297), in English and German in the
+# same record. scripts/gxp_docs.py writes the tables of gxp/system-description.md
+# and .de.md from the code — api/config.py, the Dockerfile, .gitlab-ci.yml,
+# deploy/quickstart/compose.yaml, pyproject.toml, DEPENDENCIES.md — and takes from
+# here only what the code cannot say: what a connection is for, and which ticket
+# covers a minimum version the pipeline does not test.
+#
+# tests/test_gxp_system_description.py holds this file to the code in both
+# directions: every setting that names an address has a connection here, every
+# connection names a setting, and every module of the product that opens a
+# connection is listed under the connection it opens.
+
+# One record per setting of api/config.py that names the address of another
+# service. `opened_by` lists the modules that open the connection; the test
+# finds them by syntax tree, so a new module that connects somewhere fails until
+# it is listed — and a listed one that no longer connects fails too.
+connections:
+  database_url:
+    required: true
+    service: {en: PostgreSQL, de: PostgreSQL}
+    protocol:
+      en: PostgreSQL protocol over TCP; TLS as the URL's `sslmode` sets it, `verify-full` off the host
+      de: PostgreSQL-Protokoll über TCP; TLS, wie `sslmode` in der URL es setzt, `verify-full` außerhalb des Hosts
+    purpose:
+      en: State, context repository, workflow runs, audit trail
+      de: Zustand, Kontext-Repository, Workflow-Läufe, Audit-Trail
+    opened_by: [core/db.py, cli/oversight.py, cli/retention.py, cli/runs.py, cli/verify.py, kernel/acting.py,
+                kernel/identity.py,
+                migrations/roles.py, migrations/runner.py,
+                # The retiring study pilot's import, run by hand, reads its own
+                # POSTGRES_URI instead; system-description.md section 5.2 says so.
+                pilots/study/scripts/ingest_questions.py]
+  redis_url:
+    required: true
+    service: {en: Redis, de: Redis}
+    protocol:
+      en: Redis protocol over TCP; TLS with `rediss://`
+      de: Redis-Protokoll über TCP; TLS mit `rediss://`
+    purpose:
+      en: Cache of composed context; holds no state of record
+      de: Zwischenspeicher für zusammengesetzten Kontext; hält keinen maßgeblichen Zustand
+    opened_by: [core/redis.py]
+  oidc_base_url:
+    required: true
+    service: {en: OpenID Connect provider, de: OpenID-Connect-Anbieter}
+    protocol:
+      en: HTTPS (plain HTTP refused outside `ENVIRONMENT=dev`)
+      de: HTTPS (HTTP ohne TLS außerhalb von `ENVIRONMENT=dev` abgewiesen)
+    purpose:
+      en: The signing keys (JWKS) of the eight issuers — four surfaces, each with a user and a machine client — cached for 30 minutes
+      de: Die Signaturschlüssel (JWKS) der acht Aussteller — vier Oberflächen, je mit Client für Personen und für Maschinen — 30 Minuten zwischengespeichert
+    opened_by: [api/deps.py]
+  litellm_base_url:
+    required: true
+    service: {en: Model gateway (OpenAI-compatible), de: Modell-Gateway (OpenAI-kompatibel)}
+    protocol:
+      en: HTTPS by default; plain HTTP accepted
+      de: HTTPS als Vorgabe; HTTP ohne TLS wird angenommen
+    purpose:
+      en: The model calls of `/v1/complete` and of workflows, with placeholders in place of recognised identifiers; the retiring pilots call with the values
+      de: Die Modellaufrufe von `/v1/complete` und von Workflows, mit Platzhaltern statt erkannter Bezeichner; die auslaufenden Piloten rufen mit den Werten auf
+    opened_by: [core/completion.py, pilots/banking/banking/nodes.py, pilots/study/study/nodes.py,
+                pilots/study/scripts/ingest_questions.py]
+  langfuse_host:
+    required: false
+    service: {en: Langfuse (optional), de: Langfuse (optional)}
+    protocol:
+      en: HTTPS by default; plain HTTP accepted
+      de: HTTPS als Vorgabe; HTTP ohne TLS wird angenommen
+    purpose:
+      en: Traces of model calls; off without keys
+      de: Traces der Modellaufrufe; ohne Schlüssel aus
+    opened_by: [core/tracing.py, pilots/banking/banking/graph.py, pilots/study/study/graph.py]
+
+# Connections a command opens to an address given on its command line rather than
+# set in api/config.py, and only when that option is given. One record per option,
+# `opened_by` as above; the port is the scheme's, the only one the command takes.
+command_line:
+  cc verify --notify:
+    required: false
+    scheme: https
+    service: {en: ntfy (optional), de: ntfy (optional)}
+    protocol:
+      en: HTTPS only; a URL with plain HTTP is refused before the database is read
+      de: Nur HTTPS; eine URL mit HTTP ohne TLS wird abgewiesen, bevor die Datenbank gelesen wird
+    purpose:
+      en: >-
+        The head of the hash chain after each check (CHY-290), to a topic the operator chooses, so
+        that it is kept outside the installation; a database name, a hash and counts, no personal
+        data, no credentials of Cohereny's own
+      de: >-
+        Der Kopf der Hash-Kette nach jeder Prüfung (CHY-290), an ein Thema, das der Betreiber
+        wählt, damit er außerhalb der Installation aufbewahrt wird; ein Datenbankname, ein Hash
+        und Zahlen, keine personenbezogenen Daten, keine eigenen Zugangsdaten von Cohereny
+    opened_by: [cli/verify.py]
+
+# The one connection the product accepts. Its port is read from the CMD of the
+# Dockerfile; the words are here.
+inbound:
+  service: {en: Clients of the API, de: Clients der API}
+  protocol:
+    en: HTTP; TLS is terminated by the operator's reverse proxy in front
+    de: HTTP; TLS endet am Reverse Proxy des Betreibers davor
+  purpose:
+    en: The four API surfaces under `/v1/`, each with an OIDC bearer token; `/v1/health` without
+    de: Die vier API-Oberflächen unter `/v1/`, jede mit OIDC-Bearer-Token; `/v1/health` ohne
+
+# A stated minimum version that the pipeline does not test is a claim without
+# evidence. It may stand in the description only with the ticket that settles
+# it; scripts/gxp_docs.py refuses to write the table otherwise, and refuses a
+# ticket here once the minimum is tested.
+untested_minimum:
+  Python: CHY-307

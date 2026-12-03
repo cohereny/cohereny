@@ -5,6 +5,116 @@
 # To change the contract, change the routes and run the script again.
 components:
   schemas:
+    AccountReport:
+      description: Every account Cohereny knows, for the periodic review of access (CHY-288).
+      properties:
+        accounts:
+          items:
+            $ref: '#/components/schemas/AccountReportEntry'
+          title: Accounts
+          type: array
+        changes_since:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          description: Changes are listed from this instant on; null for all of them. Accounts and memberships
+            are always listed in full.
+          title: Changes Since
+        generated_at:
+          description: The moment the report reads, one snapshot.
+          format: date-time
+          title: Generated At
+          type: string
+      required:
+      - generated_at
+      - accounts
+      title: AccountReport
+      type: object
+    AccountReportEntry:
+      description: One account, its rights, and how they came about.
+      properties:
+        actor_id:
+          description: The account's unique id in Cohereny.
+          format: uuid
+          title: Actor Id
+          type: string
+        anonymized_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          title: Anonymized At
+        changes:
+          default: []
+          description: 'Every audit entry about this account or one of its memberships, oldest first:
+            provisioned, role and technical-account flag changed, erased, added to and revoked from scopes
+            and review areas — with who did it.'
+          items:
+            $ref: '#/components/schemas/AuditTrailEntry'
+          title: Changes
+          type: array
+        created_at:
+          format: date-time
+          title: Created At
+          type: string
+        is_anonymized:
+          title: Is Anonymized
+          type: boolean
+        is_service_account:
+          description: 'A technical account (group chy-service-accounts): never counted as a person, never
+            decides at a gate or approves.'
+          title: Is Service Account
+          type: boolean
+        last_action_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          description: 'The newest audit entry this account wrote. Not the last sign-in: reading leaves
+            no entry.'
+          title: Last Action At
+        last_seen_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          description: The account's last request to Cohereny, reading included, to within an hour. Not
+            the last sign-in at the identity provider, which keeps its own. Null if the account has made
+            no request since this was recorded, and for an erased account.
+          title: Last Seen At
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'The user name from the identity provider''s first sign-in. Null for an account
+            erased under GDPR Art. 17: its name is gone.'
+          title: Name
+        review_areas:
+          default: []
+          items:
+            $ref: '#/components/schemas/ReviewAreaMembership'
+          title: Review Areas
+          type: array
+        role:
+          $ref: '#/components/schemas/Role'
+          description: The installation role, as the identity provider's groups gave it on the account's
+            last request. The provider decides whether a next request can happen.
+        scope_memberships:
+          default: []
+          items:
+            $ref: '#/components/schemas/ScopeMembershipPeriod'
+          title: Scope Memberships
+          type: array
+      required:
+      - actor_id
+      - name
+      - role
+      - is_service_account
+      - is_anonymized
+      - created_at
+      title: AccountReportEntry
+      type: object
     AnonymizeResult:
       description: 'Outcome of an erasure request.
 
@@ -35,6 +145,64 @@ components:
       - actor_id
       - anonymized_at
       title: AnonymizeResult
+      type: object
+    AuditTrailEntry:
+      description: "An audit log entry as a reader sees it: the stored entry, and who and what it names.\n\
+        \nactor_name:  the display name of actor_id — the user name from the identity\n             provider,\
+        \ \"[anonym]\" for an account erased under GDPR Art. 17,\n             null where no person acted\n\
+        target_name: the name of the object target_ref points to, where it has one\n             (a person,\
+        \ scope, review area or workflow); null otherwise\n\nThe names are read when the entry is read,\
+        \ not stored with it: they show\nwhat the object is called now. The ids are what the entry recorded."
+      properties:
+        action:
+          title: Action
+          type: string
+        actor_id:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          title: Actor Id
+        actor_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Display name of actor_id at the time of reading.
+          title: Actor Name
+        actor_role:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Actor Role
+        created_at:
+          format: date-time
+          title: Created At
+          type: string
+        id:
+          format: uuid
+          title: Id
+          type: string
+        payload:
+          additionalProperties: true
+          default: {}
+          title: Payload
+          type: object
+        target_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Name of the object target_ref names, where it has one.
+          title: Target Name
+        target_ref:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Target Ref
+      required:
+      - id
+      - action
+      - created_at
+      title: AuditTrailEntry
       type: object
     ErrorDetail:
       description: 'FastAPI''s HTTPException body. Named so the spec can point at a schema
@@ -98,6 +266,39 @@ components:
       - type
       title: FieldError
       type: object
+    MembershipRole:
+      description: 'The role a membership records in a scope — scope_memberships.role.
+
+
+        The five installation roles plus `scope_admin` (CHY-256, migration 051).
+
+        Only `scope_admin` does anything: it manages the members of the scope and
+
+        of every scope below it (kernel/scopes.py, may_manage_members). It is not
+
+        admin of the installation and gives no other right — gate decisions, roles,
+
+        periods and the audit log follow `Role`. The other five are recorded and
+
+        have no effect yet; what they mean is CHY-243. `admin` in a membership in
+
+        particular manages nothing: the value existed before the right did, and
+
+        nobody is handed a right in silence.
+
+
+        Not ranked, unlike `Role`: a scope admin is not "above" a reviewer in the
+
+        scope, they do a different thing.'
+      enum:
+      - scope_admin
+      - consumer
+      - contributor
+      - reviewer
+      - architect
+      - admin
+      title: MembershipRole
+      type: string
     RetentionClassOut:
       description: One retention class as an operator or a supervisor reads it.
       properties:
@@ -120,6 +321,11 @@ components:
             type: string
           - type: 'null'
           title: Effective From Scope
+        effective_is_shipped_default:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Effective Is Shipped Default
         effective_keep_days:
           anyOf:
           - type: integer
@@ -246,6 +452,18 @@ components:
             type: integer
           - type: 'null'
           title: Keep Days
+        reason:
+          anyOf:
+          - maxLength: 500
+            type: string
+          - type: 'null'
+          description: 'Why the period is set. Required where the change reaches a scope in GxP mode —
+            that scope, a scope above one, or the installation-wide period while any scope is in GxP mode
+            (CHY-283); optional otherwise. Goes into the audit entry `retention.policy_changed` and is
+            kept with the audit log: no personal data. Refused with 422 where it contains what looks like
+            an e-mail address, an IBAN, a phone number, a tax id, a health insurance number or a labelled
+            date of birth; names are not detected, so leave them out yourself.'
+          title: Reason
         scope_id:
           anyOf:
           - format: uuid
@@ -275,6 +493,145 @@ components:
       - owner
       - content_columns
       title: RetentionTable
+      type: object
+    ReviewAreaMembership:
+      description: 'The account in a review area, which votes at gates that name it.
+
+
+        One row per person and area: granted again, the row is current again with
+
+        the new date, and the earlier period is in `changes`.'
+      properties:
+        area_id:
+          format: uuid
+          title: Area Id
+          type: string
+        area_name:
+          title: Area Name
+          type: string
+        granted_at:
+          format: date-time
+          title: Granted At
+          type: string
+        granted_by:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          title: Granted By
+        granted_by_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Granted By Name
+        is_current:
+          title: Is Current
+          type: boolean
+        revoked_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          title: Revoked At
+        revoked_by:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          title: Revoked By
+        revoked_by_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Revoked By Name
+        scope_id:
+          format: uuid
+          title: Scope Id
+          type: string
+        scope_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Scope Name
+      required:
+      - area_id
+      - area_name
+      - scope_id
+      - granted_at
+      - is_current
+      title: ReviewAreaMembership
+      type: object
+    Role:
+      description: The five roles, least privileged first. Order is meaning.
+      enum:
+      - consumer
+      - contributor
+      - reviewer
+      - architect
+      - admin
+      title: Role
+      type: string
+    ScopeMembershipPeriod:
+      description: 'One period of the account in a scope: granted, and revoked or still current.'
+      properties:
+        granted_at:
+          format: date-time
+          title: Granted At
+          type: string
+        granted_by:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          title: Granted By
+        granted_by_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Granted By Name
+        is_current:
+          title: Is Current
+          type: boolean
+        revoked_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          title: Revoked At
+        revoked_by:
+          anyOf:
+          - format: uuid
+            type: string
+          - type: 'null'
+          title: Revoked By
+        revoked_by_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Revoked By Name
+        role:
+          $ref: '#/components/schemas/MembershipRole'
+          description: The role in the scope. `scope_admin` manages the scope's members and those below;
+            the others are recorded and grant nothing beyond the membership itself, which shows the runs
+            of the scope and those below.
+        scope_id:
+          format: uuid
+          title: Scope Id
+          type: string
+        scope_name:
+          title: Scope Name
+          type: string
+        scope_path:
+          title: Scope Path
+          type: string
+      required:
+      - scope_id
+      - scope_name
+      - scope_path
+      - role
+      - granted_at
+      - is_current
+      title: ScopeMembershipPeriod
       type: object
     UnprocessableDetail:
       description: 'A 422 that is either request validation or a rule refusing the request.
@@ -314,9 +671,91 @@ info:
 
     Generated from the application — see scripts/export_openapi.py.'
   title: Cohereny API — admin
-  version: 0.2.1
+  version: 0.3.0
 openapi: 3.1.0
 paths:
+  /v1/admin/accounts:
+    get:
+      description: 'Every account for the periodic review of access (CHY-288). `admin`, a person; recorded.
+
+
+        Each account with its id, name, installation role, whether it is a
+
+        technical account, its scope memberships and review areas — revoked ones
+
+        with date and revoker — and every change to them, with who made it. An
+
+        account erased under GDPR Art. 17 is listed without a name.
+
+
+        The role is the one the identity provider''s groups gave on the account''s
+
+        last request; whether the account can still sign in is the provider''s
+
+        answer. Reconcile this list with the provider''s.
+
+
+        Every retrieval is recorded as `account_report.exported`. A technical
+
+        account is refused, whatever its role.'
+      operationId: get_account_report_v1_admin_accounts_get
+      parameters:
+      - description: json (default) or csv.
+        in: query
+        name: format
+        required: false
+        schema:
+          default: json
+          description: json (default) or csv.
+          enum:
+          - json
+          - csv
+          title: Format
+          type: string
+      - description: List changes from this instant on (with time zone), e.g. the date of the last review.
+          Accounts and memberships are always complete.
+        in: query
+        name: changes_since
+        required: false
+        schema:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          description: List changes from this instant on (with time zone), e.g. the date of the last review.
+            Accounts and memberships are always complete.
+          title: Changes Since
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountReport'
+            text/csv:
+              schema:
+                type: string
+          description: The report. JSON by default; with format=csv one file, a header and one record
+            per line — the account, each membership period, each change — cells a spreadsheet would run
+            as a formula prefixed with ' .
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorDetail'
+          description: The actor's role does not permit this.
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnprocessableDetail'
+          description: 'The request is invalid: a field failed validation (detail is a list), or a rule
+            refused it (detail is a sentence) — for example a max_tokens above what the routing rule allows,
+            or a routing rule that could never be used submitted for approval.'
+      security:
+      - HTTPBearer: []
+      summary: Get Account Report
+      tags:
+      - admin
   /v1/admin/actors/{actor_ref}/anonymize:
     post:
       description: 'GDPR Art. 17: sever an actor''s personal identity, keep the record.
@@ -447,6 +886,21 @@ paths:
           format: uuid
           title: Scope Id
           type: string
+      - description: 'Why the scope''s own period is removed. Audited, and kept with the audit log: no
+          personal data — refused with 422 where it looks like it carries an identifier. Required where
+          the scope or a scope below it is in GxP mode (CHY-283).'
+        in: query
+        name: reason
+        required: false
+        schema:
+          anyOf:
+          - maxLength: 500
+            type: string
+          - type: 'null'
+          description: 'Why the scope''s own period is removed. Audited, and kept with the audit log:
+            no personal data — refused with 422 where it looks like it carries an identifier. Required
+            where the scope or a scope below it is in GxP mode (CHY-283).'
+          title: Reason
       responses:
         '204':
           description: Successful Response
@@ -464,15 +918,17 @@ paths:
           description: The requested object does not exist.
         '409':
           description: The change would keep the run trace or content of an active high-risk workflow
-            (risk_class high, or none) for less than six months (AI Act Art. 26(6), CHY-266).
+            (risk_class high, or none) for less than six months (AI Act Art. 26(6), CHY-266) — or, in
+            a scope in GxP mode, shorten a period under an active workflow, leave one on the shipped content
+            period, or keep the run trace for less time than the run content (CHY-302).
         '422':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/UnprocessableDetail'
           description: 'The request is invalid: a field failed validation (detail is a list), or a rule
-            or the database refused a value in it (detail is a sentence) — a NUL character in any text
-            field is refused that way on every operation.'
+            refused it (detail is a sentence) — for example a max_tokens above what the routing rule allows,
+            or a routing rule that could never be used submitted for approval.'
       security:
       - HTTPBearer: []
       summary: Remove Retention Override
@@ -484,7 +940,12 @@ paths:
 
         `keep_days: null` keeps without limit. Only `run_content` and `run_trace`
 
-        take a period; the other classes say in GET why they do not.'
+        take a period; the other classes say in GET why they do not.
+
+
+        `reason` is audited, and required where the change reaches a scope in GxP
+
+        mode (CHY-283).'
       operationId: set_retention_v1_admin_retention__retention_class__put
       parameters:
       - in: path
@@ -523,7 +984,9 @@ paths:
           description: The requested object does not exist.
         '409':
           description: The change would keep the run trace or content of an active high-risk workflow
-            (risk_class high, or none) for less than six months (AI Act Art. 26(6), CHY-266).
+            (risk_class high, or none) for less than six months (AI Act Art. 26(6), CHY-266) — or, in
+            a scope in GxP mode, shorten a period under an active workflow, leave one on the shipped content
+            period, or keep the run trace for less time than the run content (CHY-302).
         '422':
           content:
             application/json:

@@ -47,7 +47,9 @@ _MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 #: stay distinguishable — an omission looks exactly like an oversight.
 VOCABULARIES: dict[tuple[str, str], str | None] = {
     ("actors", "role"): "kernel.roles:Role",
-    ("scope_memberships", "role"): "kernel.roles:Role",
+    # 051, CHY-256: the membership role has a sixth value, `scope_admin`, that
+    # the installation role has not. Two symbols from now on, deliberately.
+    ("scope_memberships", "role"): "kernel.roles:MembershipRole",
     ("scope_nodes", "node_type"): "kernel.schema:ScopeNodeType",
     # Migration 024 (CHY-160). The same four words as a model's ceiling in
     # router/routing-config.yaml, and deliberately one symbol: the check
@@ -91,6 +93,14 @@ VOCABULARIES: dict[tuple[str, str], str | None] = {
     ("benchmark_measurements", "outcome"): "contexts.learning.schema:MeasurementOutcome",
     # 030, CHY-17 (ADR-046): the retention classes that take a period.
     ("retention_policies", "retention_class"): "kernel.schema:ConfigurableRetentionClass",
+    # 053, CHY-281 (E6): the meaning a gate fixes, and the vote's copy of it.
+    # One symbol on purpose: the vote copies the gate's word, so the two may
+    # not diverge.
+    ("workflow_nodes", "signature_meaning"): "kernel.signatures:SignatureMeaning",
+    ("review_votes", "meaning"): "kernel.signatures:SignatureMeaning",
+    # 054, CHY-280: a signing request names the decision to be signed, and the
+    # vote's foreign key binds it to the vote's — so it is the vote's word.
+    ("signing_requests", "decision"): "contexts.orchestration.schema:OversightChoice",
 }
 
 

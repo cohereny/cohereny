@@ -113,7 +113,7 @@ def figures_from_the_model(monkeypatch):
 
 async def test_figures_read_by_a_model_are_computed_on_and_the_run_waits_at_the_gate(
         pool, system_pool, scope, figures_from_the_model):
-    workflow = await _definition(pool, scope, status="active")
+    workflow = await _definition(pool, scope)
     extract = await _node(pool, workflow, "extract", "llm_call", task_type="extract_kpis",
                           input_mapping=json.dumps({"prompt": "run.statement"}),
                           output_schema=json.dumps(FIGURES_SCHEMA))
@@ -126,6 +126,9 @@ async def test_figures_read_by_a_model_are_computed_on_and_the_run_waits_at_the_
     review = await _node(pool, workflow, "review", "human_review")
     for source, target in ((extract, ratios), (ratios, anomalies), (anomalies, review)):
         await _edge(pool, workflow, source, target)
+    # Released after the graph is built: since 052 the database refuses a node
+    # on a released workflow, also from a fixture.
+    await pool.execute("UPDATE workflow_definitions SET status = 'active' WHERE id = $1", workflow)
 
     engine = orchestration.Engine(
         registry=ExecutorRegistry({"llm_call": workflows._call_model_for(pool)}),

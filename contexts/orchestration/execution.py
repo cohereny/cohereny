@@ -31,6 +31,7 @@ runner reports success without having run anything.
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -130,6 +131,49 @@ class NodeResult:
     #: model's answer added (CHY-234). The service merges it into the stored
     #: one under a row lock. `None` when the node replaced nothing.
     run_mapping: Mapping[str, str] | None = None
+
+
+def finite(result: NodeResult, node_ref: str) -> NodeResult:
+    """The result, if every number in its output is finite; else NodeExecutionFailed.
+
+    `inf` and `nan` are not JSON, and PostgreSQL refuses them in JSONB. A step
+    reaches them without raising — `1e308 - (-1e308)` is `inf` in Python — and
+    Python's own json reads `NaN` from a model's answer. Until CHY-327 such an
+    output got as far as the database, which refused it while the result was
+    recorded: a 500, and the run at `running` for good (R2-07).
+
+    Checked for every node type and not inside the compute steps: executors are
+    injected (ADR-028 point 3), and one that does not check must not be able to
+    skip it — the reason `output_schema.checked` runs in the service too. The
+    reason names where in the output, never the value (ADR-048 point 4: a named
+    reason, not a result).
+    """
+    path = _first_non_finite(result.output, ())
+    if path is not None:
+        raise NodeExecutionFailed(
+            node_ref, f"{'.'.join(path) or 'the output'} is not a finite number")
+    return result
+
+
+def _first_non_finite(value: Any, path: tuple[str, ...]) -> tuple[str, ...] | None:
+    """Where the first `inf` or `nan` sits, as dotted path segments; None if nowhere.
+
+    Only floats are looked at: an int of any size is valid JSON, and
+    `math.isfinite` would raise OverflowError on one beyond a float's range.
+    """
+    if isinstance(value, float):
+        return None if math.isfinite(value) else path
+    if isinstance(value, Mapping):
+        items = ((str(k), v) for k, v in value.items())
+    elif isinstance(value, list | tuple):
+        items = ((str(i), v) for i, v in enumerate(value))
+    else:
+        return None
+    for key, item in items:
+        found = _first_non_finite(item, (*path, key))
+        if found is not None:
+            return found
+    return None
 
 
 class NodeExecutor(Protocol):

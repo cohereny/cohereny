@@ -40,6 +40,9 @@ from pydantic import BaseModel
 
 import asyncpg
 
+# CHY-298: what each action records, held at write time.
+from kernel.audit_events import check_entry
+
 # Action naming: "{entity}.{past participle}", lowercase, dot-separated. The
 # constants exist so a typo is a NameError at import time rather than a row that
 # silently never matches a filter.
@@ -66,6 +69,8 @@ ACTION_BLOCK_APPROVED = "block.approved"
 ACTION_BLOCK_REJECTED = "block.rejected"
 # A retention period was set, changed or removed (CHY-17, ADR-046). From and to
 # both: a period that changes without saying from what cannot be judged later.
+# And the reason, where one was given — required where the change reaches a
+# scope in GxP mode, and read for identifiers before it is written (CHY-283).
 ACTION_RETENTION_POLICY_CHANGED = "retention.policy_changed"
 # One purge run: what it cleared and deleted, per table, and the periods it
 # applied. Its absence for longer than the timer interval is the signal that
@@ -76,9 +81,30 @@ ACTION_RETENTION_PURGED = "retention.purged"
 ACTION_BLOCK_PROMOTED = "block.promoted"
 ACTION_SCOPE_CREATED = "scope.created"
 ACTION_SCOPE_MEMBER_ADDED = "scope.member_added"
+# ── CHY-256: a membership ends by revocation ──────────────────────────────────
+# Who ended whose membership in a scope, and whether they ended their own. The
+# row keeps the date and the person too (migration 051); the log is where the
+# account review starts (EU-119, EU-128), and it holds the earlier periods
+# beside the later grants. A grant after a revocation is `member_added` again,
+# with `again: true` in its payload.
+ACTION_SCOPE_MEMBER_REVOKED = "scope.member_revoked"
+# ─────────────────────────────────────────────────────────────────────────────
 # Who classified direct model calls in a scope, from what to what (CHY-199). The
 # table keeps every setting too; the log is where an auditor looks first.
 ACTION_SCOPE_DIRECT_CALL_RISK_CLASS_SET = "scope.direct_call_risk_class_set"
+# The GxP mode of a scope (CHY-279): two entries for one switch, because two
+# people decide it. The request names who asked; the approval names who
+# confirmed and repeats who asked, so the log alone shows four eyes without a
+# join. An entry for switching off does not exist, because switching off does
+# not: a scope in GxP mode stays in it, and an auditor reading the log may rely
+# on that.
+ACTION_SCOPE_GXP_MODE_REQUESTED = "scope.gxp_mode_requested"
+ACTION_SCOPE_GXP_MODE_ENABLED = "scope.gxp_mode_enabled"
+# A request dropped before anyone approved it: by whom, whose request, and the
+# reason given. The reason is repeated here on purpose — it is an
+# administrative note, bounded and without personal data (migration 049), and
+# the log is where an auditor asks why a switch that was asked for never came.
+ACTION_SCOPE_GXP_MODE_WITHDRAWN = "scope.gxp_mode_withdrawn"
 # The competence order of a scope (CHY-180, ADR-050): an area that votes at a
 # gate, and who belongs to it. A revocation is an entry of its own — the row
 # keeps its date, the log keeps every change, a grant again included.
@@ -152,6 +178,86 @@ ACTION_DIRECT_CALL_SAMPLE_REVIEWED = "direct_call.sample_reviewed"
 # a counter somebody has to know to compare. No actor: the engine stopped the
 # loop, no person did.
 ACTION_RUN_LOOP_EXHAUSTED = "workflow.loop_exhausted"
+# ── versions of a workflow (CHY-291) ──────────────────────────────────────────
+# A new version was made from a released one: the whole graph copied into a
+# draft. One entry for the copy, with source and target version and the counts
+# -- not one per node: the nodes are what the source already had, and the
+# entries for changes to the draft come from editing it (CHY-285).
+ACTION_WORKFLOW_VERSION_CREATED = "workflow.version_created"
+# A node of a draft was changed (CHY-291): which node, which fields -- never
+# the values, which are configuration a reader finds on the version itself.
+ACTION_WORKFLOW_NODE_CHANGED = "workflow.node_changed"
+# A node of a draft was removed, and with it the edges that touched it
+# (CHY-291): ref and type of the node, the edges by the refs of their ends.
+# The same shape CHY-285 gives `node_added` (node_ref, node_type).
+ACTION_WORKFLOW_NODE_REMOVED = "workflow.node_removed"
+
+# ── CHY-285: the entries the GxP audit found missing ─────────────────────────
+#
+# The graph of a draft workflow (ADR-050). Who drew which node and which edge,
+# and who took an edge away, was knowable only from the final graph — which
+# says nothing about the way there, and nothing about edges that are gone.
+# Structure in the entry (ref, type, endpoints, review settings), free text by
+# field name only: the graph itself stays in its tables, as a block's content
+# stays in its versions (ADR-045), and the log is kept for good. The payload
+# builders live in contexts/orchestration/service.py (node_audit_payload,
+# connection_audit_payload) so that a version copy (CHY-291) writes the same
+# entries for the same facts.
+ACTION_WORKFLOW_NODE_ADDED = "workflow.node_added"
+ACTION_WORKFLOW_CONNECTION_ADDED = "workflow.connection_added"
+ACTION_WORKFLOW_CONNECTION_REMOVED = "workflow.connection_removed"
+# How a run ended when the engine ended it. `run_started` and the gate
+# decisions were in the log, the end was not: whether a run completed or
+# failed, and at which node, could be read only from the run row, which the
+# trace period deletes. No actor — the engine ended it, no person did. Never
+# the error text: it may carry what a library or a model wrote.
+ACTION_RUN_COMPLETED = "workflow.run_completed"
+ACTION_RUN_FAILED = "workflow.run_failed"
+# One direct call (/v1/complete) answered: which model was chosen and which
+# answered, with which block versions as context, for whom, in which scope
+# (CHY-201, folded into CHY-285). The routing table says what was intended,
+# `routing.fell_back` says when the intention was not met; this entry is the
+# one that says what happened in every case. Never prompt or answer.
+ACTION_DIRECT_CALL_ANSWERED = "direct_call.answered"
+# A person asked to sign one decision at one gate pass, in GxP mode, before
+# signing in again at the identity provider (CHY-280, REQ-GATE-006). The
+# request's id, gate, decision, checksum and expiry: the decision's own entry
+# names the same id, so the two show that the sign-in came between them. Never
+# a name or a token.
+ACTION_RUN_SIGNING_REQUESTED = "workflow.signing_requested"
+
+# ── CHY-286: searching the trail ──────────────────────────────────────────────
+# Somebody exported part of the audit trail as CSV or JSONL: who, the filters,
+# the format. A copy that leaves the installation, complete — unlike reading a
+# page, which is not recorded. Written before the first line goes out
+# (kernel/audit_search.py::record_export); with a target, it stands in that
+# object's history. The reason search text is never in it, only whether there
+# was one: it is unchecked free text, and this log is kept for good.
+ACTION_AUDIT_LOG_EXPORTED = "audit_log.exported"
+
+# ── CHY-288: the account review ───────────────────────────────────────────────
+# Somebody took the account report: every account with its role, the technical
+# account flag, its memberships with their periods and the changes to all of
+# it. Who, in which format, from when the changes were asked for, and how many
+# accounts it held. Recorded on every retrieval, not only on a file download:
+# the report is always complete and unpaged, so each retrieval is a copy of
+# who had which access — personal data about every account at once.
+ACTION_ACCOUNT_REPORT_EXPORTED = "account_report.exported"
+
+# ── CHY-290: integrity of the log and of finished runs ────────────────────────
+# A finished run's record was sealed: two SHA-256 checksums, of its trace and of
+# its content, taken in the transaction that ended it (contexts/orchestration/
+# seal.py). The run's rows stay writable for the purge, and the application role
+# may update them; this entry is where `cc verify` learns what they were at the
+# end. No actor: the end is sealed whoever brought it about. Never content —
+# only the checksums and how many rows they cover.
+ACTION_RUN_SEALED = "workflow.run_sealed"
+# `cc verify` ran: its result, the head of the chain as `seq:hash`, how many
+# links and runs it checked, and per kind how many problems it found. Recorded
+# so that the log shows the check was made and what it said — not as an anchor:
+# an entry in the database is no proof against whoever can rewrite the database.
+# No actor: the command runs as the installation, like the purge.
+ACTION_AUDIT_CHAIN_VERIFIED = "audit_chain.verified"
 
 
 def target_ref(entity_type: str, entity_id: UUID | str) -> str:
@@ -182,7 +288,14 @@ async def write_audit(
     Deliberately no try/except. If the audit write fails, the surrounding
     transaction must fail with it: a state change that could not be recorded is
     exactly the change that must not silently happen.
+
+    The entry is checked against the event catalog first (CHY-298,
+    kernel/audit_events.py): an action, field, actor or target the catalog does
+    not describe raises UndeclaredAuditEntryError, with the same effect as a failed
+    INSERT. The catalog is what the supplier documentation tells a customer the
+    log holds; an entry that contradicts it would make that document wrong.
     """
+    check_entry(action, actor_id=actor_id, target=target, payload=payload or {})
     return await conn.fetchval(
         "INSERT INTO audit_log (actor_id, action, target_ref, payload) "
         "VALUES ($1, $2, $3, $4::text::jsonb) RETURNING id",
@@ -215,6 +328,10 @@ class AuditLogEntry(BaseModel):
 
     id: UUID
     actor_id: UUID | None = None
+    # The role actor_id held when the entry was written, copied from the actors
+    # table by the trigger of migration 050 (CHY-285). None where no person
+    # acted, and for entries written before that migration.
+    actor_role: str | None = None
     action: str
     target_ref: str | None = None
     payload: dict[str, Any] = {}
@@ -226,9 +343,11 @@ async def read_entries(pool, *, target: str | None = None,
                        limit: int = 100, offset: int = 0) -> list[AuditLogEntry]:
     """A page of the log, newest first, optionally narrowed to one target or actor.
 
-    The log is read only in this module — here and in `entries_for` below.
-    api/v1/audit.py assembled the query itself until CHY-123 — a transport
-    module holding the schema of a kernel-owned table.
+    The log is read only in the kernel — here, in `entries_for` below, and in
+    kernel/audit_search.py, which answers the combined filters of CHY-286 and
+    serves GET /v1/audit-log since. api/v1/audit.py assembled the query itself
+    until CHY-123 — a transport module holding the schema of a kernel-owned
+    table.
 
     **Who may read what is not decided here**, and that is deliberate rather
     than an omission. The rule is "reviewer or higher, or the author of the
@@ -244,8 +363,10 @@ async def read_entries(pool, *, target: str | None = None,
         where = "WHERE actor_id = $1"
         params = [actor_id]
 
+    # The column list is written twice, here and in `entries_for`;
+    # tests/test_audit_log.py holds both to actor_role (050).
     rows = await pool.fetch(
-        "SELECT id, actor_id, action, target_ref, payload, created_at "
+        "SELECT id, actor_id, actor_role, action, target_ref, payload, created_at "
         f"FROM audit_log {where} "
         f"ORDER BY created_at DESC, id DESC "
         f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}",
@@ -264,7 +385,7 @@ async def entries_for(conn, target: str, actions: tuple[str, ...]) -> list[Audit
     split the answer.
     """
     rows = await conn.fetch(
-        "SELECT id, actor_id, action, target_ref, payload, created_at "
+        "SELECT id, actor_id, actor_role, action, target_ref, payload, created_at "
         "FROM audit_log WHERE target_ref = $1 AND action = ANY($2::text[]) "
         "ORDER BY created_at, id",
         target, list(actions),

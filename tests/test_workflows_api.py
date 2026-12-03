@@ -29,7 +29,7 @@ _NOW = datetime(2026, 9, 4, 9, 0, tzinfo=UTC)
 
 def _workflow_row(status: str = "draft", **kw) -> dict:
     return {
-        "id": _WF, "scope_id": _SCOPE, "name": "study", "description": None,
+        "id": _WF, "lineage_id": _WF, "scope_id": _SCOPE, "name": "study", "description": None,
         "version": 1, "superseded_by_version": None, "status": status,
         "risk_classification": {}, "risk_class": "limited",
         "created_by": uuid4(), "created_at": _NOW,
@@ -43,9 +43,12 @@ def _node_row(node_ref: str, node_type: str, **kw) -> dict:
         "node_type": node_type, "name": None, "description": None,
         "join_policy": None, "config": {}, "context_requirements": None,
         "task_type": "summarize" if node_type == "llm_call" else None,
+        "output_schema": None, "function": None, "function_version": None,
+        "document_name": None, "document_max_bytes": None, "document_max_pages": None,
         "target_workflow_id": None,
         "target_workflow_version": None, "input_mapping": {}, "output_mapping": {},
-        "review_role": None, "review_timeout": None, "on_timeout": None, **kw,
+        "review_role": None, "review_timeout": None, "on_timeout": None,
+        "review_areas": None, "review_sample_rate": None, "signature_meaning": None, **kw,
     }
 
 
@@ -82,8 +85,9 @@ def _graph_answers(nodes: list[dict], conns: list[dict], calls: list[dict] | Non
             # The workflow's scope, classified `internal`: with the workflow's
             # `limited` risk the minimum is one approver, which the valid graph
             # has. Unclassified, it would count as critical (CHY-223).
+            # Not in GxP mode: activation reads the mode since CHY-338.
             return [{"id": _SCOPE, "scope_path": "org", "node_type": "org", "name": "it",
-                     "privacy_level": "internal", "depth": 1}]
+                     "privacy_level": "internal", "depth": 1, "gxp_mode_since": None}]
         return []
     return answer
 
@@ -118,6 +122,7 @@ def test_validate_reports_a_valid_graph_as_valid():
 
     assert body["valid"] is True
     assert body["violations"] == []
+    assert body["warnings"] == []
 
 
 def test_validate_answers_200_even_when_the_graph_is_broken():
@@ -139,6 +144,29 @@ def test_validate_answers_200_even_when_the_graph_is_broken():
     assert {v["rule"] for v in body["violations"]} == {
         "mandatory_node_missing", "unreviewed_output",
     }
+
+
+@pytest.mark.req("REQ-RUN-008")
+def test_validate_warns_about_a_join_that_may_never_fire_and_stays_valid():
+    """CHY-325: a wait_all join behind a guard is told to the author, and the
+    graph stays releasable — the warning does not touch `valid`."""
+    ctx = _node_row("compose", "context_compose")
+    call = _node_row("summarize", "llm_call")
+    left, right = _node_row("left", "tool_call"), _node_row("right", "tool_call")
+    join = _node_row("join", "join_gateway", join_policy="wait_all")
+    review = _node_row("approve", "human_review")
+    guarded = _conn_row(call, left, condition={"field": "x", "op": "eq", "value": 1})
+    fallback = {**_conn_row(call, right), "label": "default"}
+    conns = [_conn_row(ctx, call), guarded, fallback,
+             _conn_row(left, join), _conn_row(right, join), _conn_row(join, review)]
+    pool = make_pool(fetchrow=_workflow_row())
+    pool.fetch.side_effect = _graph_answers([ctx, call, left, right, join, review], conns)
+    with client_for(pool) as client:
+        body = client.post(f"/v1/workflows/{_WF}/validate").json()
+
+    assert body["valid"] is True
+    assert [(w["rule"], w["node_ref"]) for w in body["warnings"]] == [
+        ("join_may_never_fire", "join")]
 
 
 def test_validate_changes_nothing():

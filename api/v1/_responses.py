@@ -257,6 +257,87 @@ BLOCK_APPROVE = {
         },
     },
 }
+#: A decision at a gate or the verdict on a sample (CHY-275, CHY-284): what the
+#: role allows, the closeness of the person to the result can still refuse, and
+#: a success may carry the self-approval notice. One wording for both routes —
+#: the rule is one (contexts/orchestration/decider.py).
+REVIEW_DECISION = {
+    403: _err(
+        "The actor's role does not permit this — or the actor is too close to the "
+        "result: a technical account (CHY-275), or, where the scope is in GxP mode, "
+        "an admin (CHY-284), whoever started the run or made the call, or anyone "
+        "while a run above this one is outside their scopes (CHY-275)."
+    ),
+    200: {
+        "description": "The decision is recorded.",
+        "headers": {
+            SELF_APPROVAL_HEADER: {
+                "description": (
+                    "Present when whoever started the run — or made the direct call — "
+                    "approved their own result: nobody second reviewed it. Possible "
+                    "only outside GxP mode, where it is refused instead. The audit "
+                    "entry carries `self_approved: true`. Absent otherwise."
+                ),
+                "schema": {"type": "string"},
+            },
+        },
+    },
+}
+
+
+class SignInRequiredDetail(BaseModel):
+    """A 401 at a decision: no valid token, as on every route — or, in GxP mode, a
+    valid token whose sign-in was not made for this signature (CHY-280, RFC 9470).
+
+    One schema for both, because OpenAPI has one slot per status code: a
+    contract that promised `error` and `shortfall` on every 401 would be wrong
+    the first time a token is missing (found by the contract fuzz, 18.11.2026).
+    Both are set exactly for the second case. Renewing the token does not help
+    there — a renewed token keeps the old auth_time — so the body says so in a
+    field a client can branch on, besides the `WWW-Authenticate` header.
+    """
+
+    detail: str
+    error: str | None = Field(
+        default=None, examples=["insufficient_user_authentication"],
+        description="`insufficient_user_authentication` when the token is valid and its "
+                    "sign-in does not count for this signature; absent for a missing or "
+                    "invalid token.")
+    shortfall: str | None = Field(
+        default=None,
+        description="With `error`: what was missing — no_signing_request, "
+                    "signing_request_unknown, signing_request_expired, no_sign_in_time, "
+                    "signed_in_before_request, sign_in_in_the_future, sign_in_used "
+                    "(kernel/signatures.py).",
+        examples=["signed_in_before_request"])
+
+
+#: A decision at a gate in GxP mode without a sign-in made for it (CHY-280):
+#: the remedy is a new signing request and a new sign-in, never a token refresh.
+SIGN_IN_REQUIRED = {
+    401: {
+        "model": SignInRequiredDetail,
+        "description": (
+            "No valid token, as everywhere — or, where the workflow's scope is in GxP "
+            "mode, the decision is a signature and was not given with a sign-in made "
+            "for it, and `error` says `insufficient_user_authentication`: no "
+            "signing_request, one "
+            "that is not for this decision or expired, a token whose auth_time is "
+            "missing or older than the request, or a sign-in that signed before "
+            "(REQ-GATE-006). Ask to sign again, sign in again with prompt=login, "
+            "decide again."
+        ),
+        "headers": {
+            "WWW-Authenticate": {
+                "description": '`Bearer` for a missing or invalid token; for a sign-in '
+                               'that does not count, RFC 9470\'s `Bearer '
+                               'error="insufficient_user_authentication", '
+                               'error_description="…", max_age="0"`.',
+                "schema": {"type": "string"},
+            },
+        },
+    },
+}
 # A create can meet the ratchet since ADR-042 (direct scopes approve on write),
 # and a rule it cannot store or approve is a 422 (CHY-165, CHY-166).
 BLOCK_CREATE = {**FORBIDDEN, **NOT_FOUND, **CONFLICT, **UNPROCESSABLE}

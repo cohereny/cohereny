@@ -31,7 +31,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from kernel.roles import Role
+from kernel.roles import MembershipRole, Role
 
 # The roles come from domain/roles.py; they are not restated here.
 #
@@ -268,25 +268,6 @@ class ScopeNode(BaseModel):
         return len(self.labels)
 
 
-class ScopeMembership(BaseModel):
-    """Assignment of an actor (user or service) to a scope with a role.
-
-    Roles control what an actor may do in this scope:
-      admin       → create scopes, manage members, delete blocks
-      architect   → create and version blocks
-      reviewer    → approve/reject merge requests
-      contributor → propose blocks (via MR)
-      consumer    → read only (API calls and context composition)
-    """
-
-    id: UUID
-    scope_id: UUID
-    actor_id: UUID
-    role: ActorRole
-    granted_at: datetime
-    granted_by: UUID | None = None
-
-
 class ScopeCreate(BaseModel):
     """What a caller may say when creating a scope.
 
@@ -320,23 +301,57 @@ class ScopeCreate(BaseModel):
 class ScopeMemberCreate(BaseModel):
     """Grant an actor a role inside one scope.
 
-    The role vocabulary is the one from domain/roles.py, and the CHECK on
-    scope_memberships.role lists the same five values (INFRA-92). Since CHY-92 a
-    membership grants something: the runs of the scope's workflows and of every
-    scope below it become visible to the member (migration 035). The role
-    inside the scope is recorded; what a person may *do* still follows their
-    global role.
+    The role vocabulary is `MembershipRole` from kernel/roles.py, and the CHECK
+    on scope_memberships.role lists the same six values (migration 051). Since
+    CHY-92 a membership grants something: the runs of the scope's workflows and
+    of every scope below it become visible to the member (migration 035).
+
+    The role inside the scope does one thing (CHY-256): `scope_admin` means
+    "manages the members of this scope and of everything below it" — adds and
+    revokes them, `scope_admin` memberships included, so a project lead may
+    name a sub-project lead. It is not admin of the installation and gives no
+    other right: gate decisions, roles, periods and the audit log follow the
+    installation role (kernel/access.py). The other five values are recorded
+    and do nothing yet.
     """
 
     actor_id: UUID
-    role: ActorRole
+    role: MembershipRole
+
+
+class ScopeMembership(BaseModel):
+    """One period of a person in a scope (CHY-256).
+
+    Current while `revoked_at` is NULL. A revoked membership keeps its row with
+    the date and the person who revoked it, as a review-area membership does
+    (CHY-180): the runs the member saw under it stay provable, and the account
+    review (CHY-288) reads "granted when, by whom; revoked when, by whom" from
+    here. Granted again, a new row — so one person may appear twice in a
+    scope's list, once revoked and once current.
+
+    Revoked rows are shown to `admin` of the installation only
+    (`include_revoked`): who had access where and when is personal data.
+    `role` is the role in the scope — `scope_admin` manages its members and
+    those of every scope below, nothing more; see ScopeMemberCreate.
+    """
+
+    actor_id: UUID
+    role: MembershipRole
+    granted_at: datetime
+    granted_by: UUID | None = None
+    revoked_at: datetime | None = None
+    revoked_by: UUID | None = None
 
 
 class MembershipOut(BaseModel):
-    """One scope the caller belongs to, and the role recorded there."""
+    """One scope the caller currently belongs to, and the role recorded there.
+
+    Revoked memberships are not listed here (CHY-256): `/v1/me` answers what
+    the caller is, not what they were; the history is on the scope.
+    """
 
     scope_id: UUID
-    role: ActorRole
+    role: MembershipRole
 
 
 class MeOut(BaseModel):
@@ -351,6 +366,78 @@ class MeOut(BaseModel):
     role: ActorRole
     is_service_account: bool
     memberships: list[MembershipOut]
+
+
+# ── GxP mode (CHY-279) ────────────────────────────────────────────────────────
+
+class GxpModeRequest(BaseModel):
+    """An open request to switch a scope into GxP mode: the first of two decisions."""
+
+    id: UUID
+    requested_by: UUID
+    requested_at: datetime
+
+
+#: The longest reason a withdrawal takes; the CHECK in migration 049 says the same.
+GXP_WITHDRAWAL_REASON_MAX = 500
+
+
+class GxpModeWithdrawal(BaseModel):
+    """Drop an open request for GxP mode, with the reason.
+
+    The reason is an administrative note — why the request is dropped — and
+    is repeated in the audit log, which is kept for good. It is no place for
+    personal data. The API reads it with the shipped redaction rules and
+    refuses it where they find an identifier (ReasonCarriesIdentifiers, 422);
+    a name nobody lists they do not find (CHY-235), so for that the person
+    writing it is the only check.
+    """
+
+    reason: str = Field(
+        min_length=1, max_length=GXP_WITHDRAWAL_REASON_MAX,
+        description="Why the request is dropped, 1 to 500 characters, not blank. An "
+                    "administrative note that lands in the audit log: no personal data. "
+                    "Refused with 422 where it contains what looks like an e-mail "
+                    "address, an IBAN, a phone number, a tax id, a health insurance "
+                    "number or a labelled date of birth; names are not detected, so "
+                    "leave them out yourself.",
+    )
+
+    @field_validator("reason")
+    @classmethod
+    def _not_blank(cls, reason: str) -> str:
+        """Whitespace is not a reason; the CHECK in migration 049 agrees, and a
+        422 here is kinder than its violation."""
+        if not reason.strip():
+            msg = "reason must not be blank"
+            raise ValueError(msg)
+        return reason
+
+
+class GxpModeState(BaseModel):
+    """Whether a scope is in GxP mode, since when, and where that was decided.
+
+    Read off the scope's ancestor chain, as the data class is: the mode is on
+    where the scope itself or any scope above it was switched on, and it has
+    no off. `pending_request` is the first half of a switch that is not yet
+    complete — null where the mode is on, because there is nothing left to
+    decide there.
+    """
+
+    scope_id: UUID
+    enabled: bool = Field(
+        description="True where this scope or a scope above it is in GxP mode. "
+                    "Once true, it stays true.")
+    enabled_since: datetime | None = Field(
+        description="When the approval that switched it on was given; null while off.")
+    enabled_by_scope_id: UUID | None = Field(
+        description="The scope whose approval switched it on — this one, or the "
+                    "highest ancestor in GxP mode; null while off.")
+    inherited: bool = Field(
+        description="True where the switch was set on a scope above this one.")
+    pending_request: GxpModeRequest | None = Field(
+        description="An open request on this scope that a second person has not "
+                    "approved yet; null where there is none or the mode is on already.")
 
 
 # ── review areas (CHY-180, ADR-050) ───────────────────────────────────────────
@@ -413,6 +500,10 @@ ConfigurableRetentionClass = Literal["run_content", "run_trace"]
 #: than a century is what `null` is for.
 MAX_KEEP_DAYS = 36_500
 
+#: The longest reason a period change takes (CHY-283). An administrative note,
+#: as the reason of a withdrawn GxP request is; the audit log carries it for good.
+RETENTION_REASON_MAX = 500
+
 
 class RetentionPolicySet(BaseModel):
     """Set how long a retention class is kept — installation-wide or for one scope.
@@ -424,6 +515,25 @@ class RetentionPolicySet(BaseModel):
 
     scope_id: UUID | None = None
     keep_days: int | None = Field(..., ge=1, le=MAX_KEEP_DAYS)
+    reason: str | None = Field(
+        default=None, max_length=RETENTION_REASON_MAX,
+        description="Why the period is set. Required where the change reaches a scope in "
+                    "GxP mode — that scope, a scope above one, or the installation-wide "
+                    "period while any scope is in GxP mode (CHY-283); optional otherwise. "
+                    "Goes into the audit entry `retention.policy_changed` and is kept with "
+                    "the audit log: no personal data. Refused with 422 where it contains "
+                    "what looks like an e-mail address, an IBAN, a phone number, a tax id, a "
+                    "health insurance number or a labelled date of birth; names are not "
+                    "detected, so leave them out yourself.",
+    )
+
+
+class RetentionOverrideRemoval(BaseModel):
+    """Take a scope's own period away, so the inherited one applies again —
+    which scope, and why. The reason as in RetentionPolicySet (CHY-283)."""
+
+    scope_id: UUID
+    reason: str | None = Field(default=None, max_length=RETENTION_REASON_MAX)
 
 
 class RetentionPolicy(BaseModel):
@@ -461,6 +571,10 @@ class RetentionClassOut(BaseModel):
     #: was declared (null: installation-wide). Absent without a scope.
     effective_keep_days: int | None = None
     effective_from_scope: UUID | None = None
+    #: For the scope asked about: true where nobody set the period that applies
+    #: — it is the one Cohereny shipped. In GxP mode no workflow is activated
+    #: while this is true for `run_content` (CHY-302). Absent without a scope.
+    effective_is_shipped_default: bool | None = None
 
 
 class ExternalStoreOut(BaseModel):

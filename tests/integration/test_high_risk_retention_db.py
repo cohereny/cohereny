@@ -19,7 +19,6 @@ than 183 days. What only the database shows:
 """
 from __future__ import annotations
 
-from functools import partial
 from uuid import UUID, uuid4
 
 import pytest
@@ -29,6 +28,7 @@ from contexts.orchestration.schema import WorkflowStatusPut
 from kernel import retention
 from kernel.errors import HighRiskPeriodTooShort
 from kernel.schema import RetentionPolicySet
+from tests.integration import _gxp
 from tests.integration._callers import caller
 
 pytestmark = pytest.mark.integration
@@ -37,8 +37,7 @@ ADMIN = caller("admin")
 SIX_MONTHS = retention.HIGH_RISK_MIN_KEEP_DAYS
 LIMITS = orchestration.DocumentLimits(max_bytes=10 * 1024 * 1024, max_pages=200)
 
-_set = partial(retention.set_policy, high_risk_scopes=orchestration.high_risk_scopes)
-_remove = partial(retention.remove_override, high_risk_scopes=orchestration.high_risk_scopes)
+_set, _remove = _gxp.set_policy, _gxp.remove_override
 
 
 async def _period(pool, scope: UUID, retention_class: str, days: int | None) -> None:
@@ -58,9 +57,11 @@ async def _workflow(pool, scope: UUID, risk_class: str | None, *, status: str = 
     """Compose, a model call, a four-eyes gate — the three mandatory types
     (ADR-004); valid in any scope, as an unclassified scope counts as critical,
     which asks for four eyes."""
+    # Built as a draft and released afterwards: since 052 the database refuses
+    # a node on a released workflow, also from a fixture.
     workflow = await pool.fetchval(
-        "INSERT INTO workflow_definitions (scope_id, name, status, risk_class) "
-        "VALUES ($1, 'it', $2, $3) RETURNING id", scope, status, risk_class)
+        "INSERT INTO workflow_definitions (scope_id, name, risk_class) "
+        "VALUES ($1, 'it', $2) RETURNING id", scope, risk_class)
     compose = await pool.fetchval(
         "INSERT INTO workflow_nodes (workflow_id, node_ref, node_type) "
         "VALUES ($1, 'compose', 'context_compose') RETURNING id", workflow)
@@ -74,6 +75,7 @@ async def _workflow(pool, scope: UUID, risk_class: str | None, *, status: str = 
         await pool.execute(
             "INSERT INTO workflow_connections (workflow_id, source_node_id, target_node_id) "
             "VALUES ($1, $2, $3)", workflow, source, target)
+    await pool.execute("UPDATE workflow_definitions SET status = $2 WHERE id = $1", workflow, status)
     return workflow
 
 

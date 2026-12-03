@@ -11,6 +11,7 @@ passes `--dry-run` through.
 """
 from __future__ import annotations
 
+import hashlib
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -19,9 +20,12 @@ from typer.testing import CliRunner
 
 from cli.main import app
 from kernel.retention import (
+    AFFECTED_IDS_LISTED,
     CLEARED_VALUES,
     INVENTORY,
+    PurgeResult,
     RetentionClass,
+    affected_summary,
     clear_assignments,
     effective_keep_days,
     periods_from,
@@ -120,7 +124,8 @@ class TestOneTransaction:
         from cli import retention as purge_module
 
         conn, transaction = self._connection()
-        zero = AsyncMock(return_value={"workflow_runs_cleared": 0})
+        zero = AsyncMock(return_value=PurgeResult(
+            counts={"workflow_runs_cleared": 0}, affected={"workflow_runs_cleared": []}))
         # The role check has its own test (tests/test_app_privileges.py); a
         # mocked connection would answer it with truthy mocks.
         with patch.object(purge_module.asyncpg, "connect", AsyncMock(return_value=conn)), \
@@ -129,7 +134,7 @@ class TestOneTransaction:
              patch.object(purge_module.retention, "record_purge", AsyncMock()) as record, \
              patch.object(purge_module.orchestration, "purge_runs", zero), \
              patch.object(purge_module.orchestration, "purge_direct_samples",
-                          AsyncMock(return_value={})), \
+                          AsyncMock(return_value=PurgeResult())), \
              patch.object(purge_module.orchestration, "workflow_scopes", AsyncMock(return_value={})), \
              patch.object(purge_module.pilots, "purge_runs", AsyncMock(return_value={})), \
              patch.object(purge_module.learning, "purge_feedback", AsyncMock(return_value={})):
@@ -141,6 +146,8 @@ class TestOneTransaction:
         record, transaction = await self._purge(dry_run=False)
         record.assert_awaited_once()
         assert record.await_args.args[1] == {"workflow_runs_cleared": 0}
+        # The ids reach the entry, also when there are none (CHY-285).
+        assert record.await_args.kwargs["affected"] == {"workflow_runs_cleared": []}
         transaction.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -175,3 +182,43 @@ class TestTheStoresClearWhatTheInventorySays:
         clause = self._normalised(clear_assignments(table))
         assert any(f"SET {clause}" in s for s in statements), (
             f"no UPDATE {table} in {store.name} clears exactly: {clause}\n{statements}")
+
+
+class TestWhichRunsAPurgeNames:
+    """The purge entry names the runs it touched (CHY-285).
+
+    Counts alone could not say later whether a run missing from an export was
+    purged or taken (CHY-289, CHY-290). Up to a bound the ids are listed; above
+    it, their hash and the count, which still ties the entry to one exact set.
+    """
+
+    def test_a_small_set_is_listed_sorted(self):
+        ids = [uuid4() for _ in range(3)]
+        summary = affected_summary(ids)
+        assert summary == {"count": 3, "ids": sorted(str(i) for i in ids)}
+
+    def test_above_the_bound_the_hash_and_the_count_stand_in(self):
+        ids = [uuid4() for _ in range(AFFECTED_IDS_LISTED + 1)]
+        summary = affected_summary(ids)
+        assert set(summary) == {"count", "sha256"}
+        assert summary["count"] == AFFECTED_IDS_LISTED + 1
+        # The same set in another order gives the same hash: whoever holds the
+        # ids can check them against the entry whichever way they were read.
+        assert affected_summary(list(reversed(ids)))["sha256"] == summary["sha256"]
+        # And a different set gives a different one -- the probe for the probe.
+        assert affected_summary(ids[1:] + [uuid4()])["sha256"] != summary["sha256"]
+
+    def test_the_hash_is_the_form_data_protection_md_describes(self):
+        """A checker (CHY-290) rebuilds the hash from the doc alone: SHA-256
+        over the sorted ids in lower case, one per line, no final line break."""
+        ids = [uuid4() for _ in range(AFFECTED_IDS_LISTED + 1)]
+        text = "\n".join(sorted(str(i).lower() for i in ids))
+        assert affected_summary(ids)["sha256"] == hashlib.sha256(text.encode()).hexdigest()
+        assert affected_summary(ids)["sha256"] != hashlib.sha256((text + "\n").encode()).hexdigest()
+
+    def test_at_the_bound_the_ids_are_still_listed(self):
+        ids = [uuid4() for _ in range(AFFECTED_IDS_LISTED)]
+        assert "ids" in affected_summary(ids)
+
+    def test_nothing_touched_is_an_empty_list_not_an_absence(self):
+        assert affected_summary([]) == {"count": 0, "ids": []}
