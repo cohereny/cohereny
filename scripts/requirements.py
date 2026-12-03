@@ -29,7 +29,9 @@ show that it does not.
   P5  every design entry has a known form; for active requirements, migrations and
       modules exist (modules by `git ls-files`); ADRs only with --arc42, because the
       arc42 document lives in another repository: locally and on the `publish` branch,
-      where docs/cohereny-arc42.md is part of the snapshot
+      where docs/cohereny-arc42.md is part of the snapshot. A module that stays in
+      GitLab (INTERNAL in scripts/public_snapshot.py) may be absent from the public
+      export only — the generated files say it is internal (CHY-360)
   P6  REQUIREMENTS.md and REQUIREMENTS.de.md are what --write produces
   P7  `inspection` has `evidence`, `planned` has `tickets`, `withdrawn` has
       `withdrawn_reason`
@@ -62,6 +64,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+
+# Next to this file: the list of paths that stay in GitLab (CHY-360). Standard
+# library only, so the publish branch's job still needs nothing but pyyaml.
+import public_snapshot
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE_DIR = ROOT / "requirements"
@@ -335,6 +341,14 @@ def adr_headings(arc42_text: str) -> set[str]:
     return set(re.findall(r"^### (ADR-\d{3}):", arc42_text, flags=re.MULTILINE))
 
 
+def _module_present(path: str, tracked: set[str], exported: bool) -> bool:
+    """A design module is there: a tracked file, a directory holding tracked
+    files, or — in the public export only — a path that stays in GitLab (CHY-360)."""
+    if path in tracked or any(t.startswith(path.rstrip("/") + "/") for t in tracked):
+        return True
+    return exported and public_snapshot.is_internal(path)
+
+
 def design_problems(source: Source, tracked: set[str], migrations_dir: Path = MIGRATIONS_DIR,
                     adrs: set[str] | None = None) -> list[str]:
     """P5: every design entry of an active requirement exists, and every ADR any
@@ -348,7 +362,14 @@ def design_problems(source: Source, tracked: set[str], migrations_dir: Path = MI
     (decided by Thomas, 12.11.2026). `adrs` is None when no arc42 document was
     given, and ADRs are then not checked — the publish branch and the local
     snapshot routine pass --arc42.
+
+    A module that stays in GitLab (`public_snapshot.is_internal`) is left out of
+    the public export on purpose, and the publish branch runs this check on that
+    export. There, and only there, its absence is no problem
+    (`public_snapshot.is_export`); in the internal repository a missing internal
+    module is named like any other (CHY-360).
     """
+    exported = public_snapshot.is_export(tracked)
     found: list[str] = []
     for r in source.requirements:
         for entry in r.design:
@@ -365,11 +386,10 @@ def design_problems(source: Source, tracked: set[str], migrations_dir: Path = MI
                 if len(files) != 1:
                     found.append(f"{r.id}: design `{entry}` — expected exactly one "
                                  f"migrations/{number}_*.sql, found {len(files)}")
-            elif kind == "module":
-                path = _MODULE.match(entry)["path"]
-                if path not in tracked and not any(t.startswith(path.rstrip("/") + "/") for t in tracked):
-                    found.append(f"{r.id}: design `{entry}` — {path} is not a tracked file or "
-                                 f"directory (renamed? then rename it here too)")
+            elif kind == "module" and not _module_present(path := _MODULE.match(entry)["path"], tracked,
+                                                          exported):
+                found.append(f"{r.id}: design `{entry}` — {path} is not a tracked file or "
+                             f"directory (renamed? then rename it here too)")
     return found
 
 
@@ -570,6 +590,7 @@ _TEXT = {
         "operator": "*The operator*",
         "inspection": "*Inspection:* {evidence}",
         "no_test": "*no test marked*",
+        "internal": "*(internal, not in the public repository)*",
         "withdrawn": "Withdrawn",
         "withdrawn_columns": ("ID", "Requirement", "Reason"),
         "status": {"active": "active", "planned": "planned", "withdrawn": "withdrawn"},
@@ -590,6 +611,7 @@ _TEXT = {
         "operator": "*Der Betreiber*",
         "inspection": "*Prüfung von Hand:* {evidence}",
         "no_test": "*kein Test markiert*",
+        "internal": "*(intern, nicht im öffentlichen Repository)*",
         "withdrawn": "Zurückgezogen",
         "withdrawn_columns": ("ID", "Anforderung", "Grund"),
         "status": {"active": "aktiv", "planned": "geplant", "withdrawn": "zurückgezogen"},
@@ -607,11 +629,19 @@ def _cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
 
-def _design_cell(entries: tuple[str, ...]) -> str:
+def _design_cell(entries: tuple[str, ...], lang: str) -> str:
+    """The design column. A module that stays in GitLab says so: the reader of
+    the public repository would otherwise look for a file that is not there
+    (CHY-360). The mark depends on the list alone, never on the tree, so the
+    internal and the public check render the same bytes."""
     parts = []
     for entry in entries:
-        kind = design_kind(entry)
-        parts.append(f"`{_MODULE.match(entry)['path']}`" if kind == "module" else entry)
+        if design_kind(entry) != "module":
+            parts.append(entry)
+            continue
+        path = _MODULE.match(entry)["path"]
+        mark = f" {_TEXT[lang]['internal']}" if public_snapshot.is_internal(path) else ""
+        parts.append(f"`{path}`{mark}")
     return ", ".join(parts)
 
 
@@ -650,7 +680,7 @@ def render(source: Source, markers: list[Marker], lang: str, version: str) -> st
         for r in rows:
             text = r.text_en if lang == "en" else r.text_de
             lines.append(f"| {r.id} | {_cell(text)} | {_cell(r.regulation)} | "
-                         f"{_design_cell(r.design)} | {_evidence_cell(r, marked.get(r.id, []), lang)} |")
+                         f"{_design_cell(r.design, lang)} | {_evidence_cell(r, marked.get(r.id, []), lang)} |")
         lines.append("")
     if withdrawn:
         lines += [f"## {t['withdrawn']}", "", "| " + " | ".join(t["withdrawn_columns"]) + " |", "|---|---|---|"]

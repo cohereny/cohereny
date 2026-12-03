@@ -184,6 +184,22 @@ def classify(files: list[str]) -> tuple[list[str], list[str]]:
     return public, unclassified
 
 
+def is_internal(path: str) -> bool:
+    """Whether a path stays in GitLab. scripts/requirements.py asks this too, so a
+    requirement may cite an internal file as its design without the check of the
+    publish branch, which sees the export, calling it missing (CHY-360): one list
+    for what leaves and for what the export may lack."""
+    return _matches(path, INTERNAL)
+
+
+def is_export(tracked: set[str]) -> bool:
+    """Whether a tree is the public export rather than this repository. Not
+    "tracks no internal path": the export carries the publish branch's own CI as
+    .gitlab-ci.yml, a name that is internal here. Its source, PUBLISH_CI, is the
+    one path this repository always tracks and the export never does (CHY-360)."""
+    return PUBLISH_CI not in tracked
+
+
 def load_patterns(root: Path) -> list[tuple[str, re.Pattern[str]]]:
     """Generic patterns plus the internal ones from .leak-patterns, if present.
 

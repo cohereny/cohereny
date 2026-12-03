@@ -29,6 +29,7 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "scripts"))
 
 req = importlib.import_module("requirements")
+snapshot = importlib.import_module("public_snapshot")
 
 ROOT = req.ROOT
 
@@ -146,6 +147,17 @@ class TestThisRepository:
         """Driven through the caller: `python scripts/requirements.py --check`."""
         assert req.main(["--check"]) == 0
         assert "ok" in capsys.readouterr().out
+
+    def test_every_rule_holds_on_the_public_export_too(self):
+        """The publish branch runs --check on the export, which lacks every
+        internal path. On 03.12.2026 that stopped release 0.3.0: REQ-QUALITY-005
+        cites renovate.json, which stays in GitLab (CHY-360). The design check of
+        this repository, seen as the export sees it."""
+        assert not snapshot.is_export(req.tracked_files())
+        exported = {t for t in req.tracked_files() if not snapshot.is_internal(t)}
+        exported.add(".gitlab-ci.yml")  # the export carries the publish CI at its root
+        assert snapshot.is_export(exported)
+        assert req.design_problems(req.load(), exported) == []
 
     def test_enough_was_found_to_mean_anything(self):
         """P8 stated on its own, so a scanner that goes blind is named as such and
@@ -394,6 +406,36 @@ class TestDesign:
         source = self._source(tmp_path, "module contexts/orchestration")
         assert req.design_problems(source, TRACKED, migrations) == []
 
+    def test_an_internal_module_may_be_absent_from_the_public_export(self, tmp_path, migrations):
+        """CHY-360: renovate.json stays in GitLab. TRACKED holds no internal path,
+        so it is a tree the way the publish branch sees it."""
+        assert snapshot.is_internal("renovate.json")
+        source = self._source(tmp_path, "module renovate.json")
+        assert req.design_problems(source, TRACKED, migrations) == []
+
+    def test_an_internal_module_must_exist_in_the_internal_repository(self, tmp_path, migrations):
+        """Counter-probe: a tree that tracks the source of the publish CI is the
+        internal repository, and there a missing internal module is named like
+        any other."""
+        source = self._source(tmp_path, "module renovate.json")
+        problems = req.design_problems(source, TRACKED | {snapshot.PUBLISH_CI}, migrations)
+        assert problems == [("REQ-GATE-001: design `module renovate.json` — renovate.json is not a "
+                             "tracked file or directory (renamed? then rename it here too)")]
+
+    def test_the_export_carries_its_own_ci_and_is_still_the_export(self, tmp_path, migrations):
+        """The publish branch has a .gitlab-ci.yml of its own — internal by name
+        here. The first version of CHY-360 took that for the internal repository
+        and failed on the real export; only the missing PUBLISH_CI decides."""
+        source = self._source(tmp_path, "module renovate.json")
+        assert req.design_problems(source, TRACKED | {".gitlab-ci.yml"}, migrations) == []
+
+    def test_the_export_excuses_internal_modules_only(self, tmp_path, migrations):
+        """Counter-probe: in the export a missing public module is still named."""
+        source = self._source(tmp_path, "module renovate.json, module scripts/gone.py")
+        problems = req.design_problems(source, TRACKED, migrations)
+        assert problems == [("REQ-GATE-001: design `module scripts/gone.py` — scripts/gone.py is not a "
+                             "tracked file or directory (renamed? then rename it here too)")]
+
     def test_a_migration_must_exist_exactly_once(self, tmp_path, migrations):
         missing = self._source(tmp_path, "migration 099")
         assert any("expected exactly one migrations/099_*.sql, found 0" in p
@@ -473,6 +515,16 @@ class TestGenerated:
                          "verification: operator\n    text:\n      en: No path")
         _, _, en, de = self._render(tmp_path, operator)
         assert "| *The operator* |" in en and "| *Der Betreiber* |" in de
+
+    def test_an_internal_module_says_so_and_a_public_one_does_not(self, tmp_path):
+        """CHY-360: the reader of the public repository is told the file is not
+        there, in both languages; the mark comes from the list, not the tree."""
+        internal = _edit(GATE_YAML, "design: [ADR-004, module contexts/orchestration/graph.py]",
+                         "design: [ADR-004, module renovate.json]")
+        _, _, en, de = self._render(tmp_path, internal)
+        assert "| ADR-004, `renovate.json` *(internal, not in the public repository)* |" in en
+        assert "| ADR-004, `renovate.json` *(intern, nicht im öffentlichen Repository)* |" in de
+        assert "| ADR-050, `api/deps.py` |" in en
 
     def test_a_pipe_in_a_text_does_not_break_the_table(self, tmp_path):
         piped = _edit(GATE_YAML, "en: No path leaves without a gate.", "en: Either a | or nothing.")
