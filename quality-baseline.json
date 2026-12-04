@@ -14,8 +14,8 @@
   "codespell": 41,
   "coverage_percent": 91.4,
   "planned_operations": 7,
-  "planned_requirements": 7,
-  "requirement_markers": 24,
+  "planned_requirements": 0,
+  "requirement_markers": 369,
   "ruff": {
     "ARG": 19,
     "ASYNC": 0,
@@ -23,9 +23,9 @@
     "C90": 3,
     "EM": 10,
     "N": 0,
-    "PL": 62,
+    "PL": 64,
     "RUF": 5,
-    "S": 13,
+    "S": 14,
     "SIM": 0,
     "TRY": 11,
     "UP": 6

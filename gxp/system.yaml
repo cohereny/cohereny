@@ -24,7 +24,9 @@ connections:
     purpose:
       en: State, context repository, workflow runs, audit trail
       de: Zustand, Kontext-Repository, Workflow-Läufe, Audit-Trail
-    opened_by: [core/db.py, cli/oversight.py, cli/retention.py, cli/runs.py, cli/verify.py, kernel/acting.py,
+    opened_by: [core/db.py, cli/export.py, cli/oversight.py, cli/report.py, cli/retention.py, cli/runs.py,
+                cli/verify.py,
+                kernel/acting.py,
                 kernel/identity.py,
                 migrations/roles.py, migrations/runner.py,
                 # The retiring study pilot's import, run by hand, reads its own

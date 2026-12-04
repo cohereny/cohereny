@@ -244,3 +244,142 @@ requirements:
     design: [module scripts/gxp_docs.py, module kernel/audit_events.py, module kernel/retention.py,
              module gxp/audit-events.yaml, module gxp/records.yaml]
     tickets: [CHY-298]
+
+  # ── CHY-287: the report of a run ─────────────────────────────────────────────
+  - id: REQ-AUDIT-013
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        The report of a run gives, for a reviewer who sees the run, its steps with model,
+        block versions, input and output, the decisions at its gates as signatures with the
+        state of their input, its audit trail with people by name, and whether its record is
+        unchanged since the run ended — the judgement of `cc verify` for that run — as JSON,
+        and as HTML, Markdown and PDF to read and print. For a signature on paper it names
+        the record by the two checksums of its seal, and offers lines to sign only where the
+        run is sealed and unchanged. Text from a model or a person appears in no form as
+        markup.
+      de: >-
+        Der Bericht eines Laufs gibt einer Person ab `reviewer`, die den Lauf sieht, seine
+        Schritte mit Modell, Bausteinfassungen, Ein- und Ausgabe, die Entscheidungen an seinen
+        Gates als Unterschriften mit dem Zustand ihrer Eingabe, seinen Audit-Trail mit
+        Klarnamen und ob seine Aufzeichnung seit dem Ende des Laufs unverändert ist — das
+        Urteil von `cc verify` für diesen Lauf —, als JSON sowie als HTML, Markdown und PDF
+        zum Lesen und Drucken. Für eine Unterschrift auf Papier nennt er die Aufzeichnung über
+        die beiden Prüfsummen ihres Siegels und bietet Zeilen zum Unterschreiben nur an, wo
+        der Lauf versiegelt und unverändert ist. Text aus einem Modell oder von einer Person
+        erscheint in keiner Form als Markup.
+    regulation: "EU GMP Annex 11 (2011) §8.1, §8.2; EU GMP Annex 11 draft (2025) §13.9; PIC/S PI 041-1 (2021) §9.9 item 4"
+    catalog: [EU-098, EU-099, EU-145]
+    design: [module contexts/orchestration/report.py, module contexts/orchestration/service.py,
+             module api/v1/workflows.py, module cli/report.py]
+    tickets: [CHY-287]
+
+  - id: REQ-AUDIT-014
+    status: active
+    criticality: supporting
+    verification: test
+    text:
+      en: >-
+        Every retrieval of a run's report is recorded in the audit trail before the report is
+        returned — the format, and the state and checksums of the seal as the report gave
+        them — and the report carries that entry as the last of its trail; through the API
+        with the person, through `cc report run` without one.
+      de: >-
+        Jeder Abruf des Berichts eines Laufs wird im Audit-Trail aufgezeichnet, bevor der
+        Bericht zurückgegeben wird — das Format sowie Zustand und Prüfsummen des Siegels, wie
+        der Bericht sie angab —, und der Bericht führt diesen Eintrag als letzten seines
+        Trails; über die API mit der Person, über `cc report run` ohne.
+    regulation: "EU GMP Annex 11 draft (2025) §13.9"
+    catalog: [EU-145]
+    design: [module contexts/orchestration/service.py, module kernel/audit_events.py]
+    tickets: [CHY-287]
+
+  # ── CHY-289: the export of the installation ─────────────────────────────────
+  - id: REQ-AUDIT-015
+    status: active
+    criticality: critical
+    verification: test
+    text:
+      en: >-
+        `cc export` writes every table the application keeps — the inventory of
+        kernel/retention.py, each exception named with its reason — as JSON Lines from one
+        snapshot, with a manifest (version, migration state, time, its audit entry, the head
+        of the hash chain, and per table its rows, SHA-256 and every column with type, NULL,
+        key, reference and description), a readable cover in HTML, Markdown and PDF, and
+        SHA256SUMS. Values appear as stored, with the runs' placeholders; the mapping keys are
+        not in it. The export is recorded before anything is read, and the copy holds the
+        record.
+      de: >-
+        `cc export` schreibt jede Tabelle, die die Anwendung führt — das Inventar von
+        kernel/retention.py, jede Ausnahme mit ihrem Grund genannt — als JSON Lines aus einer
+        Momentaufnahme, mit einem Manifest (Version, Migrationsstand, Zeitpunkt, sein
+        Audit-Eintrag, der Kopf der Hash-Kette und je Tabelle Zeilen, SHA-256 und jede Spalte
+        mit Typ, NULL, Schlüssel, Verweis und Beschreibung), einem lesbaren Deckblatt als
+        HTML, Markdown und PDF und SHA256SUMS. Werte erscheinen wie gespeichert, mit den
+        Platzhaltern der Läufe; die Schlüssel der Zuordnungen sind nicht enthalten. Der
+        Export wird aufgezeichnet, bevor etwas gelesen wird, und die Kopie enthält die
+        Aufzeichnung.
+    regulation: "EU GMP Annex 11 draft (2025) §7.5, §12.9; PIC/S PI 041-1 (2021) §7.7.5, §9.4 item 3; 21 CFR 11.10(b)"
+    catalog: [EU-066, EU-100, EU-101, EU-102, US-004, US-005, US-068, IND-018]
+    design: [module kernel/export.py, module cli/export.py, module kernel/readable.py]
+    tickets: [CHY-289]
+
+  - id: REQ-AUDIT-016
+    status: active
+    criticality: supporting
+    verification: test
+    text:
+      en: >-
+        `cc export --verify` checks a copy against its own SHA256SUMS and manifest — every
+        file there with its checksum, no file unlisted, every table file with the rows the
+        manifest names — and ends with a non-zero code when anything differs.
+      de: >-
+        `cc export --verify` prüft eine Kopie gegen ihre eigene SHA256SUMS und ihr Manifest —
+        jede Datei vorhanden mit ihrer Prüfsumme, keine Datei ungelistet, jede Tabellendatei
+        mit den Zeilen, die das Manifest nennt — und endet mit einem Code ungleich null, wenn
+        etwas abweicht.
+    regulation: "PIC/S PI 041-1 (2021) §7.7.5"
+    catalog: [EU-100, US-068]
+    design: [module kernel/export.py]
+    tickets: [CHY-289]
+
+  - id: REQ-AUDIT-017
+    status: active
+    criticality: supporting
+    verification: test
+    text:
+      en: >-
+        Every table and every column the application keeps carries a description in the
+        database, which the export's format description reads; a migration that adds a table
+        or a column without one fails the test suite.
+      de: >-
+        Jede Tabelle und jede Spalte, die die Anwendung führt, trägt in der Datenbank eine
+        Beschreibung, aus der die Formatbeschreibung des Exports liest; eine Migration, die
+        eine Tabelle oder Spalte ohne Beschreibung anlegt, lässt die Testsuite fallen.
+    regulation: "EU GMP Annex 11 draft (2025) §12.9"
+    catalog: [IND-018, EU-100]
+    design: [module migrations/057_column_comments.sql, module kernel/export.py]
+    tickets: [CHY-289]
+
+  - id: REQ-AUDIT-018
+    status: active
+    criticality: critical
+    verification: operator
+    text:
+      en: >-
+        The operator runs `cc export` on the host only, keeps the copy as the run content it
+        holds, hands the mapping keys over separately from it and only to whom the values are
+        meant for, and keeps the SHA-256 of manifest.json or SHA256SUMS with the record of
+        the handover.
+      de: >-
+        Der Betreiber führt `cc export` nur auf dem Host aus, behandelt die Kopie wie den
+        Inhalt der Läufe, den sie enthält, übergibt die Schlüssel der Zuordnungen getrennt
+        davon und nur an die, für die die Werte bestimmt sind, und bewahrt die SHA-256 von
+        manifest.json oder SHA256SUMS mit dem Nachweis der Übergabe auf.
+    regulation: "EU GMP Annex 11 draft (2025) §7.5"
+    catalog: [EU-066, IND-018]
+    design: [module cli/export.py]
+    tickets: [CHY-289]
+

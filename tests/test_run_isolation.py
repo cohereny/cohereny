@@ -41,6 +41,8 @@ SYSTEM_CONTEXT_ALLOWED = {
     "cli/oversight.py",           # gates nobody decided, expired or escalated (ADR-050)
     "cli/verify.py",              # `cc verify`: the seals of every run, read only (CHY-290)
     "cli/runs.py",                # runs whose process died, ended as failed (CHY-326)
+    "cli/report.py",              # `cc report run`: the report of any run, recorded (CHY-287)
+    "cli/export.py",              # `cc export`: a copy of every table, recorded (CHY-289)
 }
 _SYSTEM_NAMES = {"get_system_pool", "as_system", "connect_as_system"}
 

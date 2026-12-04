@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cohereny-api"
-version = "0.3.0"
+version = "0.4.0"
 description = "Cohereny — Context-aware LLM Middleware (FastAPI)"
 # Also the supplier in the SBOM (scripts/sbom_supplier.py, CHY-22).
 authors = [{ name = "Thomas Roth" }]
@@ -31,6 +31,9 @@ dependencies = [
     # Reads a run's PDF documents to text (CHY-174, ADR-049). The banking
     # pilot brought it into the image already; the runner names it now.
     "pypdf>=4.0",
+    # Sets the PDF form of a run's report (CHY-287, contexts/orchestration/
+    # report.py). BSD; brings Pillow. pypdf above reads PDFs, it does not set them.
+    "reportlab>=5.1",
 ]
 
 [project.scripts]

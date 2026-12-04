@@ -48,6 +48,7 @@ from kernel.schema import (
     share_as_stored,
 )
 from kernel.signatures import ContentState, SignatureMeaning
+from kernel.audit_search import AuditTrailEntry
 
 NodeType = Literal[
     "context_compose", "llm_call", "tool_call",
@@ -857,6 +858,84 @@ class RunNodesOut(BaseModel):
                     "a gate: an output that arrives here after its loop ran out has "
                     "not met the loop's criterion — only its budget was spent.",
     )
+
+
+#: What the seal of a run says about its rows now (CHY-287). The first five
+#: follow from the judgement `cc verify` makes (contexts/orchestration/seal.py),
+#: the last two are runs without a seal to judge.
+SealState = Literal["unchanged", "content_cleared", "unconfirmed", "changed", "form_unknown",
+                    "not_ended", "not_sealed"]
+
+#: json: the record. html, md, pdf: readable copies of it (contexts/orchestration/report.py).
+ReportFormat = Literal["json", "html", "md", "pdf"]
+
+
+class RunSealOut(BaseModel):
+    """The seal of a run and whether its rows still give it (CHY-290, CHY-287).
+
+    The two checksums were written into the chained audit log in the
+    transaction that ended the run. They name the record for a signature on
+    paper (EU GMP Annex 11 draft §13.9): a later change to the run's trace or
+    content makes its rows no longer give them, and the report and `cc verify`
+    say so.
+    """
+
+    state: SealState = Field(
+        description="unchanged: the rows give the checksums taken at the end. "
+                    "content_cleared: the retention period cleared the content, and the "
+                    "audit log names the purge or expiry; the trace is unchanged. "
+                    "unconfirmed: cleared, and the log can neither confirm nor refute it. "
+                    "changed: the rows no longer give the checksums — see `problems`. "
+                    "form_unknown: sealed in a form this version cannot compute. "
+                    "not_ended: the run has not ended, so it has no seal yet. "
+                    "not_sealed: the run ended before seals were taken (migration 055).",
+    )
+    sealed_at: datetime | None = Field(default=None, description="When the run was sealed.")
+    form: int | None = Field(default=None, description="The form of the seal (seal.FORM).")
+    algorithm: str | None = Field(default=None, description="`sha256`.")
+    trace_sha256: str | None = Field(
+        default=None, description="Checksum of the run's trace at its end: who, when, which "
+                                  "status, which model, the votes with their signatures.")
+    content_sha256: str | None = Field(
+        default=None, description="Checksum of the run's content at its end: inputs, "
+                                  "outputs, reasons, documents.")
+    problems: list[str] = Field(
+        default_factory=list,
+        description="What `cc verify` reports for this run, by kind: run_trace_changed, "
+                    "run_content_changed, run_content_not_cleared, run_cleared_unaccounted, "
+                    "run_seal_form_unknown. Empty when nothing is wrong.",
+    )
+
+
+class RunReportOut(BaseModel):
+    """A run as one record to read, print and sign (CHY-287).
+
+    The run, every pass through every node with its model, block versions,
+    output and the decisions at its gates, the run's audit trail with people
+    by name, and what the run's seal says about its rows now. Values appear
+    with the run's placeholders, as they are stored and as they were signed;
+    the values behind them stay with POST …/resolve.
+
+    Every retrieval is recorded as `workflow.run_report_exported` before the
+    report is returned; that entry is the last of `audit_trail`.
+    """
+
+    retrieval_id: UUID = Field(
+        description="The audit entry recording this retrieval. A printout names it.")
+    generated_at: datetime = Field(description="When this retrieval was recorded.")
+    run: WorkflowRunOut
+    workflow_name: str | None = Field(
+        default=None, description="`name vN` of the workflow version that ran.")
+    started_by: str | None = Field(
+        default=None, description="Display name of who started the run, as it reads now.")
+    steps: list[NodeExecutionOut] = Field(
+        description="Every pass through every node, in the order they ran; at a "
+                    "human_review gate with the input decided on and the decisions cast.")
+    exhausted_loops: list[ExhaustedLoopOut] = Field(default_factory=list)
+    seal: RunSealOut
+    audit_trail: list[AuditTrailEntry] = Field(
+        description="Every audit entry about the run, oldest first, people and objects by "
+                    "name; the last one records this retrieval.")
 
 
 class RunResolveRequest(BaseModel):

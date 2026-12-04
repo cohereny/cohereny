@@ -259,6 +259,23 @@ ACTION_RUN_SEALED = "workflow.run_sealed"
 # No actor: the command runs as the installation, like the purge.
 ACTION_AUDIT_CHAIN_VERIFIED = "audit_chain.verified"
 
+# ── CHY-287: the readable report of a run ─────────────────────────────────────
+# Somebody took the report of one run — its steps, signatures, audit trail and
+# what its seal says now — as JSON or as a page to print. The format and the
+# seal's state with its checksums, so that a printout found later can be matched
+# to its retrieval. Recorded on every retrieval, before the report is returned;
+# the report carries this entry as the last of its trail. An account through
+# the API, nobody through `cc report run`, which runs as the installation.
+ACTION_RUN_REPORT_EXPORTED = "workflow.run_report_exported"
+
+# ── CHY-289: the export of the installation ───────────────────────────────────
+# `cc export` began a complete copy of the installation's records: the form of
+# the export and how many tables it holds. Written before anything is read, in a
+# transaction of its own, so an export that fails halfway is recorded too; the
+# copy holds this entry and names it in its manifest. No actor: the command runs
+# as the installation, from the host.
+ACTION_INSTALLATION_EXPORTED = "installation.exported"
+
 
 def target_ref(entity_type: str, entity_id: UUID | str) -> str:
     """Build the `{type}:{uuid}` reference used by audit_log.target_ref.

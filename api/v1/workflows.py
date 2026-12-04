@@ -90,7 +90,11 @@ from contexts.orchestration.schema import (
     RunFilter,
     RunListOut,
     RunStatus,
+    # the readable report of a run (CHY-287)
+    ReportFormat,
+    RunReportOut,
 )
+from contexts.orchestration import report as report_page
 from contexts.repository import service as repository
 from contexts.repository.schema import ComposeRequest
 from core.db import get_pool, get_system_pool
@@ -859,6 +863,65 @@ async def get_run_nodes(
     under `output.content`.
     """
     return await service.run_nodes(pool, actor, run_id)
+
+
+#: The report page needs nothing from anywhere: no script, no image, no font,
+#: no form. Its own inline style sheet is all it uses. A second line behind the
+#: escaping in contexts/orchestration/report.py — a model's answer in the page
+#: cannot run even if one were missed.
+REPORT_PAGE_POLICY = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+
+
+@router.get(
+    "/runs/{run_id}/report",
+    response_model=RunReportOut,
+    responses={
+        200: {
+            "content": {
+                "text/html": {"schema": {"type": "string"}},
+                "text/markdown": {"schema": {"type": "string"}},
+                "application/pdf": {"schema": {"type": "string", "format": "binary"}},
+            },
+            "description": "The report. JSON by default — the record. format=html: one page to "
+                           "read and print; md: Markdown text; pdf: an A4 document with its "
+                           "fonts embedded. The readable forms carry lines to sign on paper "
+                           "where the run is sealed and unchanged.",
+        },
+        **FORBIDDEN, **NOT_FOUND, **UNPROCESSABLE,
+    },
+)
+async def get_run_report(
+    run_id: UUID,
+    report_format: ReportFormat = Query(
+        "json", alias="format", description="json (default), html, md or pdf."),
+    actor: CurrentUser = Depends(require_auth),
+    pool=Depends(get_pool),
+) -> RunReportOut | Response:
+    """A run as one record to read, print and sign (CHY-287). `reviewer`; recorded.
+
+    JSON by default; `format=html`, `md` or `pdf` for a readable copy.
+
+    The run, every step with its model, block versions and output, the
+    decisions at its gates as signatures, its audit trail with people by name,
+    and what its seal says now: unchanged since the run ended, its content
+    cleared at the end of its period, or changed — the same judgement as
+    `cc verify`. The seal's two checksums name the record for a signature on
+    paper. Values appear with the run's placeholders, as stored and as signed.
+
+    Every retrieval is recorded as `workflow.run_report_exported`, the last
+    entry of the report's own trail. A run the caller does not see answers 404.
+    """
+    built = await service.run_report(pool, actor, run_id, report_format=report_format)
+    if report_format == "json":
+        return built
+    content, media_type = report_page.render(built, report_format)
+    return Response(
+        content=content, media_type=media_type,
+        # Every form gets the policy: a browser shown the Markdown or the PDF
+        # inline has nothing to load or run from them either.
+        headers={"Content-Security-Policy": REPORT_PAGE_POLICY,
+                 "Content-Disposition": f'inline; filename="run-{run_id}.{report_format}"'},
+    )
 
 
 _PURGED = {
