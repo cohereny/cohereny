@@ -10,6 +10,17 @@ inkompatibel ändern — der Abschnitt sagt es —, eine Patch-Version (0.X.Y) k
 Ausgabe hat auf GitHub ein Pre-Release mit dem Tag `vX.Y.Z`. Die Abschnitte vor 0.2.0 sind
 Schnappschüsse des Entwicklungs-Repositorys und heißen nach ihrem Datum.
 
+## 0.4.0 — 2026-12-04
+
+### Neu
+- **Der Bericht eines Laufs, zum Lesen, Drucken und Unterschreiben.** `GET /v1/workflows/runs/{run_id}/report` gibt einen Lauf als eine Aufzeichnung: seine Schritte mit Modell, Bausteinfassungen, Ein- und Ausgabe, die Entscheidungen an seinen Gates als Unterschriften mit dem Zustand ihrer Eingabe, seinen Audit-Trail mit Klarnamen und was sein Siegel jetzt sagt — seit dem Ende unverändert, Inhalt vom Löschlauf geleert oder geändert: das Urteil von `cc verify` für diesen Lauf. `format=json` (Standard) ist die Aufzeichnung; `html`, `md` und `pdf` sind lesbare Kopien, die mit einem Deckblatt beginnen — jeder Prüfpunkt mit Häkchen oder Kreuz, Schritte und Entscheidungen in Kurzform — und die gespeicherten Daten in einen Anhang legen; das PDF bettet seine Schriften ein. Für eine Unterschrift auf Papier nennt der Bericht die Aufzeichnung über die beiden Prüfsummen ihres Siegels und bietet Zeilen zum Unterschreiben nur für einen versiegelten, unveränderten Lauf an. Werte erscheinen mit den Platzhaltern des Laufs, wie gespeichert und wie unterschrieben. Ab `reviewer`, für einen Lauf, den man sieht; jeder Abruf wird als `workflow.run_report_exported` aufgezeichnet, bevor der Bericht zurückgegeben wird. `cc report run <run_id>` gibt dasselbe auf dem Host, für jeden Lauf.
+- **Ein vollständiger Export der Installation.** `cc export --out DIR` schreibt jede Tabelle, die die Anwendung führt, als JSON Lines aus einer Momentaufnahme, jede Zeile so, wie PostgreSQL sie schreibt, in UTC; dazu `manifest.json` — Version, Migrationsstand, Kopf der Hash-Kette und je Tabelle Zeilen, SHA-256 und jede Spalte mit Typ, Schlüssel, Verweis und Beschreibung —, ein Deckblatt als HTML, Markdown und PDF, das jede Spalte beschreibt, und `SHA256SUMS`, das auch `sha256sum -c` liest. Werte erscheinen mit den Platzhaltern der Läufe; die Schlüssel der Zuordnungen sind nicht in der Kopie, sie werden getrennt übergeben. Jeder Export wird als `installation.exported` aufgezeichnet, bevor etwas gelesen wird. `cc export --verify DIR` prüft eine Kopie gegen ihre eigenen Prüfsummen und ihr Manifest. Nur auf dem Host, nie über die API.
+
+### Geändert
+- **Eine neue Laufzeitabhängigkeit: reportlab.** Sie setzt die PDF-Fassungen von Bericht und Export (BSD-Lizenz; bringt Pillow mit). Die DejaVu-Schriften, die die PDFs einbetten, liegen mit ihrer Lizenz unter `kernel/fonts/` im Code. Das Image wird entsprechend größer.
+- **Jede Tabelle und jede Spalte ist in der Datenbank beschrieben.** Migration 057 ergänzt ein `COMMENT` für die 241 Spalten und 12 Tabellen, die keines hatten, und berichtigt zwei, die nicht mehr sagten, was der Code tut; der Export liest seine Formatbeschreibung von dort. Sie ändert keine Daten, keine Constraints und keine Rechte und läuft in Augenblicken.
+- **Zwei weitere Audit-Ereignisse.** `workflow.run_report_exported` und `installation.exported` stehen im Ereigniskatalog der Lieferantenunterlagen ([gxp/records-and-audit-trail.de.md](gxp/records-and-audit-trail.de.md)); Lesen wird jetzt in fünf Fällen aufgezeichnet.
+
 ## 0.3.0 — 2026-12-03
 
 ### Neu

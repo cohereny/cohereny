@@ -9,6 +9,17 @@ behaviour incompatibly — the section says so —, a patch version (0.X.Y) only
 release has a pre-release on GitHub tagged `vX.Y.Z`. The sections before 0.2.0 are snapshots
 of the development repository, named after their date.
 
+## 0.4.0 — 2026-12-04
+
+### Added
+- **The report of a run, to read, print and sign.** `GET /v1/workflows/runs/{run_id}/report` gives one run as one record: its steps with model, block versions, input and output, the decisions at its gates as signatures with the state of their input, its audit trail with people by name, and what its seal says now — unchanged since the run ended, its content cleared by the purge, or changed: the judgement of `cc verify` for that run. `format=json` (the default) is the record; `html`, `md` and `pdf` are readable copies that open with a cover page — each check with a tick or a cross, the steps and decisions in short — and put the stored data into an appendix; the PDF embeds its fonts. For a signature on paper the report names the record by the two checksums of its seal, and offers lines to sign only for a run that is sealed and unchanged. Values appear with the run's placeholders, as stored and as signed. From `reviewer` up, for a run the caller sees; every retrieval is recorded as `workflow.run_report_exported` before the report is returned. `cc report run <run_id>` gives the same on the host, for any run.
+- **A complete export of the installation.** `cc export --out DIR` writes every table the application keeps as JSON Lines from one snapshot, each row as PostgreSQL writes it, in UTC; with `manifest.json` — version, migration state, the head of the hash chain, and per table its rows, SHA-256 and every column with type, key, reference and description —, a cover in HTML, Markdown and PDF that describes every column, and `SHA256SUMS`, which `sha256sum -c` reads as well. Values appear with the runs' placeholders; the mapping keys are not in the copy, hand them over separately. Each export is recorded as `installation.exported` before anything is read. `cc export --verify DIR` checks a copy against its own checksums and manifest. On the host only, never through the API.
+
+### Changed
+- **A new runtime dependency: reportlab.** It sets the PDF forms of the report and the export (BSD licence; it brings Pillow). The DejaVu fonts the PDFs embed ship with the code under `kernel/fonts/`, with their licence. The image grows accordingly.
+- **Every table and every column is described in the database.** Migration 057 adds a `COMMENT` to the 241 columns and 12 tables that had none, and corrects two that no longer said what the code does; the export reads its description of the format from there. It changes no data, no constraint and no right, and runs in moments.
+- **Two more audit events.** `workflow.run_report_exported` and `installation.exported` are in the event catalog of the supplier documents ([gxp/records-and-audit-trail.md](gxp/records-and-audit-trail.md)); reading is recorded in five cases now.
+
 ## 0.3.0 — 2026-12-03
 
 ### Added

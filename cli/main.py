@@ -14,6 +14,12 @@ Subcommands:
   cc verify [--expect SEQ:HASH]...   → recompute the audit chain and the seals of
                                        finished runs; print the head to keep outside
   cc runs reap [--dry-run]           → end runs whose process died, without a sign of life
+  cc report run <run_id> [--format html|md|pdf|json] [--out FILE]
+                                     → the report of one run: steps, signatures,
+                                       audit trail and what its seal says now
+  cc export --out DIR                → a complete copy of the records: JSON Lines per
+                                       table, manifest, cover, SHA256SUMS
+  cc export --verify DIR             → check such a copy against its own checksums
 
 Environment:
   PILOT_DATA_DIR    holds examples/ (input PDFs) and outputs/ (results);
@@ -46,6 +52,7 @@ import asyncio
 import os
 import re
 import subprocess
+import uuid
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Optional
@@ -64,6 +71,9 @@ oversight_app = typer.Typer(help="Oversight: gates nobody decided", no_args_is_h
 app.add_typer(oversight_app, name="oversight")
 runs_app = typer.Typer(help="Runs: workflow runs nothing continues", no_args_is_help=True)
 app.add_typer(runs_app, name="runs")
+report_app = typer.Typer(help="Reports: a run as one record to read, print and sign",
+                         no_args_is_help=True)
+app.add_typer(report_app, name="report")
 
 # Both locations used to be hard-coded paths of one host. They are read per
 # call rather than at import, so a changed environment (or a test) takes effect
@@ -403,3 +413,105 @@ def runs_reap(
     typer.echo(f"runs reap — {label}:")
     for name, count in counts.items():
         typer.echo(f"  {name:28} {count}")
+
+
+# ── The readable report of a run (CHY-287) ────────────────────────────────────
+
+#: What `cc report run --format` takes; the API's formats.
+_REPORT_FORMATS = ("html", "json", "md", "pdf")
+
+
+@report_app.command("run")
+def report_run(
+    run_id: Annotated[str, typer.Argument(help="The id of the workflow run")],
+    report_format: Annotated[str, typer.Option(
+        "--format",
+        help="html (default): a page to read and print; md: Markdown; pdf: an A4 document "
+             "(needs --out); json: the record")] = "html",
+    out: Annotated[Path | None, typer.Option(
+        "--out", help="Write to this file, readable by its owner only, instead of stdout")] = None,
+    database_url: Annotated[str | None, typer.Option(
+        "--database-url", help="Overrides DATABASE_URL from the environment")] = None,
+) -> None:
+    """The report of one workflow run: steps, signatures, audit trail, seal (CHY-287).
+
+    The same report as GET /v1/workflows/runs/{run_id}/report, for the operator
+    on the host. As the installation: every run, whoever started it. Recorded
+    as `workflow.run_report_exported` without a person before anything is
+    written. Values appear with the run's placeholders. Exit 0: written; 1: no
+    such run; 2: a wrong call.
+    """
+    if report_format not in _REPORT_FORMATS:
+        typer.echo(f"--format takes {', '.join(_REPORT_FORMATS)}", err=True)
+        raise typer.Exit(code=2)
+    if report_format == "pdf" and out is None:
+        typer.echo("--format pdf writes a file: give --out", err=True)
+        raise typer.Exit(code=2)
+    try:
+        wanted = uuid.UUID(run_id)
+    except ValueError:
+        typer.echo(f"not a run id: {run_id!r}", err=True)
+        raise typer.Exit(code=2) from None
+    # Late, as for the other database commands: cli/report.py loads asyncpg and
+    # the orchestration context.
+    from cli import report
+
+    content = asyncio.run(report.run(database_url, wanted, report_format=report_format))
+    if content is None:
+        typer.echo(f"no run {wanted}", err=True)
+        raise typer.Exit(code=1)
+    if out is None:
+        typer.echo(content.decode("utf-8"))
+        return
+    # 0600: the report holds the run's content, with placeholders, and its trail.
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(content)
+    typer.echo(f"report of run {wanted} written to {out}")
+
+
+# ── The export of the installation (CHY-289) ──────────────────────────────────
+
+@app.command("export")
+def export_command(
+    out: Annotated[Path | None, typer.Option(
+        "--out", help="Write a complete copy into this directory, new or empty")] = None,
+    verify_dir: Annotated[Path | None, typer.Option(
+        "--verify", help="Check a copy in this directory against its own checksums")] = None,
+    database_url: Annotated[str | None, typer.Option(
+        "--database-url", help="Overrides DATABASE_URL from the environment")] = None,
+) -> None:
+    """A complete copy of the installation's records, or the check of one (CHY-289).
+
+    --out DIR: every table the application keeps as JSON Lines, one snapshot,
+    with manifest.json, a cover in HTML, Markdown and PDF that describes every
+    column, and SHA256SUMS. Values appear with the runs' placeholders; the
+    mapping keys are not in it. Recorded as `installation.exported` before
+    anything is read. Files for their owner only.
+
+    --verify DIR: every file against SHA256SUMS, nothing unlisted, every table
+    file with the rows its manifest names. Exit 0: written or intact; 1: the
+    check found something; 2: a wrong call.
+    """
+    if (out is None) == (verify_dir is None):
+        typer.echo("give exactly one of --out and --verify", err=True)
+        raise typer.Exit(code=2)
+    # Late, as for the other database commands: cli/export.py loads asyncpg,
+    # the kernel and reportlab.
+    from cli import export as command
+
+    if verify_dir is not None:
+        problems = command.verify(verify_dir)
+        for problem in problems:
+            typer.echo(f"  {problem}")
+        typer.echo(f"export {verify_dir}: {'intact' if not problems else 'NOT intact'}")
+        raise typer.Exit(code=1 if problems else 0)
+    try:
+        manifest = asyncio.run(command.run(database_url, out))
+    except FileExistsError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from None
+    rows = sum(table["rows"] for table in manifest["tables"])
+    typer.echo(f"export written to {out}: {len(manifest['tables'])} tables, {rows} rows, "
+               f"audit entry {manifest['export']['audit_entry']}")
+

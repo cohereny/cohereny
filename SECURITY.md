@@ -107,7 +107,10 @@ welcome.
   their content. A search of the audit log that names a person or reaches across objects,
   and every export of it, is `admin`'s; an export leaves as a CSV or JSONL file, and from
   there its protection is the operator's — Cohereny records who took which part, not where
-  it went. A membership is revoked with a date and a person, never deleted: from the
+  it went. The report of a run follows the rule of its history — from `reviewer` up, for a
+  run the caller sees, every retrieval audited — and a PDF or a printout made from it leaves
+  the installation the same way; so does a copy of everything made with `cc export`, which
+  only the host can make and which leaves the mapping keys out. A membership is revoked with a date and a person, never deleted: from the
   revocation on the person no longer sees the scope's runs, and the row stays for the
   account review, readable by `admin` only — a lock at the identity provider alone does
   not end a membership. The isolation holds against application faults, not

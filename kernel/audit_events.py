@@ -269,6 +269,11 @@ EVENTS: dict[str, Event] = {
         S, ("audit_chain",),
         ("result", "head", "links", "entries", "anchors_given", "anchors_matched", "problems",
          "runs")),
+    # the readable report of a run (CHY-287): a person through the API, nobody
+    # through `cc report run`
+    "workflow.run_report_exported": Event(E, ("workflow_run",), ("format", "seal")),
+    # the export of the installation (CHY-289): `cc export`, as the installation
+    "installation.exported": Event(S, (NO_TARGET,), ("form", "tables")),
 }
 
 del A, S, E

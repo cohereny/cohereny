@@ -209,6 +209,11 @@ import steps
 from contexts.orchestration import seal
 from kernel import audit_chain
 from kernel.audit import ACTION_RETENTION_PURGED, ACTION_RUN_SEALED
+# CHY-287: the readable report of a run.
+from contexts.orchestration import report as report_page
+from contexts.orchestration.schema import ReportFormat, RunReportOut, RunSealOut
+from kernel import audit_search
+from kernel.audit import ACTION_RUN_REPORT_EXPORTED
 
 logger = logging.getLogger(__name__)
 
@@ -2279,16 +2284,97 @@ async def run_nodes(pool, caller: Caller, run_id: UUID) -> RunNodesOut:
         row = await store.run(conn, run_id)
         if row is None:
             raise RunNotFound
-        history = await store.execution_history(conn, run_id)
-        graph = await _load_graph(conn, row["workflow_id"])
-        counted = {r["connection_id"]: r["traversals"]
-                   for r in await store.traversals(conn, run_id)}
-        signed: dict[UUID, list[GateSignatureOut]] = {}
-        for vote in await store.gate_signatures(conn, run_id):
-            signed.setdefault(vote["execution_id"], []).append(_signature_out(vote))
-    return RunNodesOut(run_id=run_id, status=row["status"],
-                       nodes=[_execution_out(r, signed) for r in history],
-                       exhausted_loops=_exhausted_loops(graph, counted))
+        nodes, exhausted = await _steps(conn, row)
+    return RunNodesOut(run_id=run_id, status=row["status"], nodes=nodes,
+                       exhausted_loops=exhausted)
+
+
+async def _steps(conn, run_row) -> tuple[list[NodeExecutionOut], list[ExhaustedLoopOut]]:
+    """Every pass of a run with the decisions at its gates, and its exhausted loops.
+
+    One reading for GET …/nodes and for the report (CHY-287), so the two show
+    a run the same way.
+    """
+    run_id = run_row["id"]
+    history = await store.execution_history(conn, run_id)
+    graph = await _load_graph(conn, run_row["workflow_id"])
+    counted = {r["connection_id"]: r["traversals"]
+               for r in await store.traversals(conn, run_id)}
+    signed: dict[UUID, list[GateSignatureOut]] = {}
+    for vote in await store.gate_signatures(conn, run_id):
+        signed.setdefault(vote["execution_id"], []).append(_signature_out(vote))
+    return ([_execution_out(r, signed) for r in history],
+            _exhausted_loops(graph, counted))
+
+
+# ── the readable report of a run (CHY-287) ────────────────────────────────────
+
+async def run_report(pool, caller: Caller, run_id: UUID, *,
+                     report_format: ReportFormat) -> RunReportOut:
+    """A run as one record to read, print and sign, for a reviewer who sees it (CHY-287).
+
+    `reviewer`, as for the run's history in the audit log (CHY-286): the report
+    carries that history. Whoever does not see the run gets RunNotFound, as on
+    the run's own route (CHY-92). Recorded as `workflow.run_report_exported`.
+    """
+    reader = await resolve_actor(pool, caller)
+    require(reader, "reviewer")
+    async with acting.acting_as(pool, reader.id) as conn:
+        return await build_report(conn, run_id, actor_id=reader.id,
+                                  report_format=report_format)
+
+
+async def build_report(conn, run_id: UUID, *, actor_id: UUID | None,
+                       report_format: ReportFormat) -> RunReportOut:
+    """The report of a run as `conn` sees it, its retrieval recorded on `conn`.
+
+    One transaction: the report and the entry recording it commit together, or
+    neither does — nothing is returned unrecorded. The entry is written after
+    the run and its seal are read and before its history is, so the history in
+    the report ends with this retrieval and a printout names its own entry.
+
+    The seal is judged as `cc verify` judges it (report.seal_now), from the
+    rows `conn` sees and the purges the log records. `actor_id` None for
+    `cc report run`, which works on a connection in the system context.
+    """
+    async with conn.transaction():
+        row = await store.run(conn, run_id)
+        if row is None:
+            raise RunNotFound
+        nodes, exhausted = await _steps(conn, row)
+        sealed = await _seal_now(conn, row)
+        retrieval_id = await write_audit(
+            conn, action=ACTION_RUN_REPORT_EXPORTED, actor_id=actor_id,
+            target=target_ref("workflow_run", run_id),
+            payload=report_page.audit_payload(report_format, sealed))
+        trail = [entry async for entry in audit_search.every_entry(
+            conn, audit_search.AuditQuery(target=target_ref("workflow_run", run_id),
+                                          newest_first=False),
+            names={"workflow": workflow_names})]
+        labels = await store.workflow_labels(conn, [row["workflow_id"]])
+        starter = (await display_names(conn, [row["actor_id"]])
+                   if row["actor_id"] is not None else {})
+    [recorded] = [entry for entry in trail if entry.id == retrieval_id]
+    return RunReportOut(
+        retrieval_id=retrieval_id, generated_at=recorded.created_at, run=_run_out(row),
+        workflow_name=labels.get(row["workflow_id"]),
+        started_by=starter.get(row["actor_id"]), steps=nodes, exhausted_loops=exhausted,
+        seal=sealed, audit_trail=trail)
+
+
+async def _seal_now(conn, run_row) -> RunSealOut:
+    """What the run's seal says about its rows now, judged as `cc verify` judges it."""
+    ended = run_row["status"] in _TERMINAL_RUN_STATES
+    if not ended:
+        return report_page.seal_now([], None, seal.Accounted(), ended=False)
+    run_id = run_row["id"]
+    entries = [seal.SealEntry(run_id, entry.payload, entry.created_at)
+               for entry in await entries_for(conn, target_ref("workflow_run", run_id),
+                                              (ACTION_RUN_SEALED,))]
+    if not entries:
+        return report_page.seal_now([], None, seal.Accounted(), ended=True)
+    return report_page.seal_now(entries, await store.run_record(conn, run_id),
+                           await _accounted(conn), ended=True)
 
 
 def _exhausted_loops(graph: analysis.Graph, counted: dict[UUID, int]) -> list[ExhaustedLoopOut]:

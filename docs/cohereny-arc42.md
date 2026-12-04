@@ -4,9 +4,9 @@
 
 **SHAPE · ADAPT · LEARN · REPEAT**
 
-> **Version:** 2.77 (basiert auf Whitepaper v4.45)
+> **Version:** 2.78 (basiert auf Whitepaper v4.45)
 > **Autor:** Thomas Roth
-> **Datum:** 2026-12-03
+> **Datum:** 2026-12-04
 > **Status:** Pre-Release (vor 1.0)
 > **Template:** Arc42 v8.2 (arc42.org)
 
@@ -20,6 +20,11 @@
 >
 > **Ziel und Stand:** Cohereny ist ein Pre-Release. Das Dokument beschreibt das Ziel 1.0; was
 > heute fehlt, trägt den Meilenstein, der es bringt (→ M5 … M8, Übersicht im Whitepaper §10).
+
+**Änderungen v2.77 → v2.78 (2026-12-04) — CHY-287, CHY-289: Laufbericht und Export (Gate M5b):**
+- **ADR-051, Umsetzungsstand:** Der Bericht eines Laufs (`GET /v1/workflows/runs/{id}/report`, `cc report run`) rechnet das Siegel mit dem Urteil von `cc verify` nach und nennt seine beiden Prüfsummen für eine Unterschrift auf Papier; `cc export` trägt den Kopf der Kette im Manifest.
+- **Neue Laufzeitabhängigkeit:** `reportlab` (BSD, bringt Pillow) setzt die PDF-Fassungen; eingebettet sind die DejaVu-Schriften (`kernel/fonts/`, Herkunft und Lizenz daneben). Die lesbaren Formen HTML, Markdown und PDF liegen in `kernel/readable.py`, gemeinsam für Bericht und Export.
+- **Migration 057:** Jede Tabelle und Spalte trägt eine Beschreibung in der Datenbank; die Formatbeschreibung des Exports liest sie von dort.
 
 **Änderungen v2.76 → v2.77 (2026-12-03) — CHY-359, CHY-325: Release 0.3.0:**
 - **§5.6, Zusammenführung:** Ein Lauf, bei dem nicht jeder Pfad an einem `wait_all`-Join ankommt, endet als `failed` und nennt Join und Zweige; die Prüfung eines Workflows warnt vor dieser Form, ohne sie abzuweisen (CHY-325). Bis zum Release unter Embargo und deshalb erst jetzt nachgetragen.
@@ -5137,6 +5142,8 @@ CHY-256, CHY-257, CHY-280, CHY-281, CHY-282, CHY-283, CHY-328, INFRA-167, ADR-00
 **Status:** Entschieden (10./11.11.2026, E2) · **Ergänzt:** ADR-009
 
 > **Umsetzungsstand (02.12.2026):** gebaut mit CHY-290 (Migration 055), auf dev seit 02.12.2026 (!259). Erster Lauf von `cc verify` gegen den Bestand von dev am selben Tag: 2775 Glieder für 2775 Einträge, keine Befunde.
+>
+> **Ergänzt (04.12.2026):** Der Bericht eines Laufs (CHY-287, !266) urteilt über das Siegel genauso wie `cc verify` (`seal.judge`) und bietet Zeilen zum Unterschreiben auf Papier nur für einen versiegelten, unveränderten Lauf; sie nennen die beiden Prüfsummen. Das Manifest von `cc export` (CHY-289, !267) trägt den Kopf der Kette; die Kopie enthält Audit-Log und Kette, sodass ein Empfänger beide nachrechnen kann.
 
 **Kontext:** Das Audit-Log ist seit Migration 011 nur anhängbar, seit CHY-85 (033) hat die Anwendung kein Recht, das zu
 ändern. Die Migrationsrolle (Eigentümerin) und der Superuser können einen Trigger abschalten, einen Eintrag ändern und

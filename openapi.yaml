@@ -3359,6 +3359,79 @@ components:
       - nodes
       title: RunNodesOut
       type: object
+    RunReportOut:
+      description: 'A run as one record to read, print and sign (CHY-287).
+
+
+        The run, every pass through every node with its model, block versions,
+
+        output and the decisions at its gates, the run''s audit trail with people
+
+        by name, and what the run''s seal says about its rows now. Values appear
+
+        with the run''s placeholders, as they are stored and as they were signed;
+
+        the values behind them stay with POST …/resolve.
+
+
+        Every retrieval is recorded as `workflow.run_report_exported` before the
+
+        report is returned; that entry is the last of `audit_trail`.'
+      properties:
+        audit_trail:
+          description: Every audit entry about the run, oldest first, people and objects by name; the
+            last one records this retrieval.
+          items:
+            $ref: '#/components/schemas/AuditTrailEntry'
+          title: Audit Trail
+          type: array
+        exhausted_loops:
+          items:
+            $ref: '#/components/schemas/ExhaustedLoopOut'
+          title: Exhausted Loops
+          type: array
+        generated_at:
+          description: When this retrieval was recorded.
+          format: date-time
+          title: Generated At
+          type: string
+        retrieval_id:
+          description: The audit entry recording this retrieval. A printout names it.
+          format: uuid
+          title: Retrieval Id
+          type: string
+        run:
+          $ref: '#/components/schemas/WorkflowRunOut'
+        seal:
+          $ref: '#/components/schemas/RunSealOut'
+        started_by:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Display name of who started the run, as it reads now.
+          title: Started By
+        steps:
+          description: Every pass through every node, in the order they ran; at a human_review gate with
+            the input decided on and the decisions cast.
+          items:
+            $ref: '#/components/schemas/NodeExecutionOut'
+          title: Steps
+          type: array
+        workflow_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: '`name vN` of the workflow version that ran.'
+          title: Workflow Name
+      required:
+      - retrieval_id
+      - generated_at
+      - run
+      - steps
+      - seal
+      - audit_trail
+      title: RunReportOut
+      type: object
     RunResolveRequest:
       additionalProperties: false
       description: Which steps to have resolved; the run's input always comes with them.
@@ -3424,6 +3497,81 @@ components:
       - input_data
       - nodes
       title: RunResolvedOut
+      type: object
+    RunSealOut:
+      description: 'The seal of a run and whether its rows still give it (CHY-290, CHY-287).
+
+
+        The two checksums were written into the chained audit log in the
+
+        transaction that ended the run. They name the record for a signature on
+
+        paper (EU GMP Annex 11 draft §13.9): a later change to the run''s trace or
+
+        content makes its rows no longer give them, and the report and `cc verify`
+
+        say so.'
+      properties:
+        algorithm:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: '`sha256`.'
+          title: Algorithm
+        content_sha256:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'Checksum of the run''s content at its end: inputs, outputs, reasons, documents.'
+          title: Content Sha256
+        form:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: The form of the seal (seal.FORM).
+          title: Form
+        problems:
+          description: 'What `cc verify` reports for this run, by kind: run_trace_changed, run_content_changed,
+            run_content_not_cleared, run_cleared_unaccounted, run_seal_form_unknown. Empty when nothing
+            is wrong.'
+          items:
+            type: string
+          title: Problems
+          type: array
+        sealed_at:
+          anyOf:
+          - format: date-time
+            type: string
+          - type: 'null'
+          description: When the run was sealed.
+          title: Sealed At
+        state:
+          description: 'unchanged: the rows give the checksums taken at the end. content_cleared: the
+            retention period cleared the content, and the audit log names the purge or expiry; the trace
+            is unchanged. unconfirmed: cleared, and the log can neither confirm nor refute it. changed:
+            the rows no longer give the checksums — see `problems`. form_unknown: sealed in a form this
+            version cannot compute. not_ended: the run has not ended, so it has no seal yet. not_sealed:
+            the run ended before seals were taken (migration 055).'
+          enum:
+          - unchanged
+          - content_cleared
+          - unconfirmed
+          - changed
+          - form_unknown
+          - not_ended
+          - not_sealed
+          title: State
+          type: string
+        trace_sha256:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'Checksum of the run''s trace at its end: who, when, which status, which model,
+            the votes with their signatures.'
+          title: Trace Sha256
+      required:
+      - state
+      title: RunSealOut
       type: object
     RunStatus:
       description: The state of a pilot run.
@@ -4736,7 +4884,7 @@ info:
     \ in the application log by it.\n\nThis specification is generated from the running application and\
     \ checked into\nthe repository as `openapi.yaml`; CI fails when the two disagree (ADR-029).\n"
   title: Cohereny API
-  version: 0.3.0
+  version: 0.4.0
 openapi: 3.1.0
 paths:
   /v1/admin/accounts:
@@ -8725,6 +8873,97 @@ paths:
       security:
       - HTTPBearer: []
       summary: Decide Oversight
+      tags:
+      - workflows
+  /v1/workflows/runs/{run_id}/report:
+    get:
+      description: 'A run as one record to read, print and sign (CHY-287). `reviewer`; recorded.
+
+
+        JSON by default; `format=html`, `md` or `pdf` for a readable copy.
+
+
+        The run, every step with its model, block versions and output, the
+
+        decisions at its gates as signatures, its audit trail with people by name,
+
+        and what its seal says now: unchanged since the run ended, its content
+
+        cleared at the end of its period, or changed — the same judgement as
+
+        `cc verify`. The seal''s two checksums name the record for a signature on
+
+        paper. Values appear with the run''s placeholders, as stored and as signed.
+
+
+        Every retrieval is recorded as `workflow.run_report_exported`, the last
+
+        entry of the report''s own trail. A run the caller does not see answers 404.'
+      operationId: get_run_report_v1_workflows_runs__run_id__report_get
+      parameters:
+      - in: path
+        name: run_id
+        required: true
+        schema:
+          format: uuid
+          title: Run Id
+          type: string
+      - description: json (default), html, md or pdf.
+        in: query
+        name: format
+        required: false
+        schema:
+          default: json
+          description: json (default), html, md or pdf.
+          enum:
+          - json
+          - html
+          - md
+          - pdf
+          title: Format
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunReportOut'
+            application/pdf:
+              schema:
+                format: binary
+                type: string
+            text/html:
+              schema:
+                type: string
+            text/markdown:
+              schema:
+                type: string
+          description: 'The report. JSON by default — the record. format=html: one page to read and print;
+            md: Markdown text; pdf: an A4 document with its fonts embedded. The readable forms carry lines
+            to sign on paper where the run is sealed and unchanged.'
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorDetail'
+          description: The actor's role does not permit this.
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorDetail'
+          description: The requested object does not exist.
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnprocessableDetail'
+          description: 'The request is invalid: a field failed validation (detail is a list), or a rule
+            refused it (detail is a sentence) — for example a max_tokens above what the routing rule allows,
+            or a routing rule that could never be used submitted for approval.'
+      security:
+      - HTTPBearer: []
+      summary: Get Run Report
       tags:
       - workflows
   /v1/workflows/runs/{run_id}/resolve:

@@ -336,6 +336,32 @@ events:
       geprüft: das Ergebnis, den Kopf der Kette und je Art, wie viele Befunde es gab. Ein
       Nachweis, dass geprüft wurde, kein Anker: Der Kopf, gegen den verglichen wird, wird
       außerhalb der Installation aufbewahrt.
+  workflow.run_report_exported:
+    en: >-
+      Somebody took the report of a run — its steps, the decisions at its gates, its audit
+      trail and what its seal says now — as JSON, HTML, Markdown or PDF. Recorded on every
+      retrieval, before the report is returned, with the format and the seal's state and
+      checksums, so that a printout can be matched to its retrieval; the report carries this
+      entry as the last of its trail. A person through the API, nobody through `cc report run`.
+    de: >-
+      Jemand hat den Bericht eines Laufs abgerufen — seine Schritte, die Entscheidungen an
+      seinen Gates, seinen Audit-Trail und was sein Siegel jetzt sagt — als JSON, HTML,
+      Markdown oder PDF. Aufgezeichnet bei jedem Abruf, bevor der Bericht zurückgegeben wird,
+      mit dem Format und dem Zustand des Siegels samt Prüfsummen, damit sich ein Ausdruck
+      seinem Abruf zuordnen lässt; der Bericht führt diesen Eintrag als letzten seines
+      Trails. Eine Person über die API, niemand über `cc report run`.
+  installation.exported:
+    en: >-
+      `cc export` began a complete copy of the installation's records — every table the
+      application keeps, as JSON Lines with a manifest and checksums. Recorded before anything
+      is read, in a transaction of its own, so an export that fails halfway is recorded too;
+      the copy holds this entry and names it. No actor: the command runs as the installation.
+    de: >-
+      `cc export` hat eine vollständige Kopie der Aufzeichnungen der Installation begonnen —
+      jede Tabelle, die die Anwendung führt, als JSON Lines mit Manifest und Prüfsummen.
+      Aufgezeichnet, bevor etwas gelesen wird, in eigener Transaktion, damit auch ein Export
+      aufgezeichnet ist, der auf halbem Weg scheitert; die Kopie enthält diesen Eintrag und
+      nennt ihn. Ohne Akteur: Der Befehl läuft als Installation.
 fields:
   accounts:
     en: How many accounts the account report held.
@@ -534,15 +560,19 @@ fields:
     en: The identifiers found in the document, counted by kind and rule.
     de: Die im Dokument gefundenen Bezeichner, gezählt nach Art und Regel.
   form:
-    en: The form of the seal, which says which tables and columns its checksums cover.
-    de: Die Form des Siegels, die sagt, welche Tabellen und Spalten seine Prüfsummen abdecken.
+    en: >-
+      The form of the seal, which says which tables and columns its checksums cover; for an
+      export, the form of the export, which says how its files are written.
+    de: >-
+      Die Form des Siegels, die sagt, welche Tabellen und Spalten seine Prüfsummen abdecken;
+      bei einem Export die Form des Exports, die sagt, wie seine Dateien geschrieben sind.
   format:
     en: >-
       The format of the export: `csv` or `jsonl` for the audit trail, `json` or `csv` for the
-      account report.
+      account report, `json`, `html`, `md` or `pdf` for the report of a run.
     de: >-
       Das Format des Exports: `csv` oder `jsonl` beim Audit-Trail, `json` oder `csv` beim
-      Benutzerbericht.
+      Benutzerbericht, `json`, `html`, `md` oder `pdf` beim Bericht eines Laufs.
   four_eyes:
     en: >-
       How four eyes was satisfied for a data-flow block, or that it is required.
@@ -815,6 +845,15 @@ fields:
   scopes_with_own_period:
     en: How many scopes had a period of their own.
     de: Wie viele Bereiche eine eigene Frist hatten.
+  seal:
+    en: >-
+      What the run's seal said when the report was taken: `unchanged`, `content_cleared`,
+      `unconfirmed`, `changed`, `form_unknown`, `not_ended` or `not_sealed`, the checksums of
+      the seal with its form and time, and, for `changed`, what `cc verify` reports for the run.
+    de: >-
+      Was das Siegel des Laufs beim Abruf sagte: `unchanged`, `content_cleared`,
+      `unconfirmed`, `changed`, `form_unknown`, `not_ended` oder `not_sealed`, die Prüfsummen
+      des Siegels mit Form und Zeitpunkt und bei `changed`, was `cc verify` für den Lauf meldet.
   sections:
     en: The sections of the pilot configuration that changed.
     de: Die geänderten Abschnitte der Pilot-Konfiguration.
@@ -878,6 +917,9 @@ fields:
   supersedes_version:
     en: The number of the version this one replaces, if any.
     de: Die Nummer der Fassung, die diese ersetzt, falls es eine gibt.
+  tables:
+    en: How many tables the export holds, one file each.
+    de: Wie viele Tabellen der Export enthält, je eine Datei.
   target_node_ref:
     en: The node the edge leads to.
     de: Der Knoten, zu dem die Kante führt.
